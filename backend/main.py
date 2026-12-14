@@ -18,24 +18,41 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.config import Settings, configure_logging, get_settings
+from backend.database.repository import SupabasePrescriptionRepository
 from backend.dependencies import build_container
 from backend.exceptions import PillSathiError
 from backend.routes import (
     audio_router,
+    caregiver_router,
     prescriptions_router,
     translation_router,
     upload_router,
     verification_router,
 )
-from backend.schemas.prescription import HealthCheckResponse
+from backend.schemas.prescription import HealthCheckResponse, ProviderDiagnostics
 
 logger = logging.getLogger(__name__)
+
+
+def _log_startup_diagnostics(cfg: Settings) -> None:
+    diagnostics = cfg.get_startup_diagnostics()
+    logger.info("Startup credential diagnostics", extra=diagnostics)
+    if cfg.supabase_enabled and not diagnostics["supabaseServiceRoleKeyPrivileged"]:
+        logger.warning(
+            "SUPABASE_SERVICE_ROLE_KEY is not a privileged server secret or service_role JWT; "
+            "private Storage uploads and RLS-protected tables will be rejected.",
+            extra={
+                "key_kind": diagnostics["supabaseServiceRoleKeyKind"],
+                "bucket": diagnostics["supabaseStorageBucket"],
+            },
+        )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the PillSathi FastAPI application."""
     cfg = settings or get_settings()
     configure_logging(cfg)
+    _log_startup_diagnostics(cfg)
 
     application = FastAPI(
         title="PillSathi Healthcare Accessibility API",
@@ -107,16 +124,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health_check(request: Request) -> HealthCheckResponse:
         container = request.app.state.container
         repo_ok = await container.repository.ping()
+        is_supabase = isinstance(container.repository, SupabasePrescriptionRepository)
+        storage_ok: bool | None = None
+        if is_supabase and repo_ok:
+            try:
+                await container.repository.verify_storage_bucket()
+                storage_ok = True
+            except PillSathiError:
+                storage_ok = False
+
+        settings_obj = container.settings
+        if settings_obj.vision_provider == "synthetic_demo":
+            vision_name = "synthetic_demo"
+        elif settings_obj.gemini_api_key:
+            vision_name = "gemini"
+        else:
+            vision_name = "gemini (unconfigured)"
+
+        if settings_obj.translation_provider == "synthetic_demo":
+            translation_name = "synthetic_demo"
+        elif settings_obj.translation_provider == "gemini":
+            translation_name = "gemini" if settings_obj.gemini_api_key else "gemini (unconfigured)"
+        elif settings_obj.sarvam_api_key:
+            translation_name = "sarvam+gemini" if (settings_obj.translation_provider == "auto" and settings_obj.gemini_api_key) else "sarvam"
+        elif settings_obj.translation_provider == "sarvam":
+            translation_name = "sarvam (unconfigured)"
+        elif settings_obj.gemini_api_key:
+            translation_name = "gemini"
+        else:
+            translation_name = "synthetic_demo"
+
+        if settings_obj.voice_provider == "placeholder":
+            voice_name = "placeholder"
+        elif settings_obj.voice_provider == "gemini":
+            voice_name = "gemini" if settings_obj.gemini_api_key else "gemini (unconfigured)"
+        elif settings_obj.voice_provider == "elevenlabs":
+            voice_name = (
+                "elevenlabs"
+                if (settings_obj.elevenlabs_api_key and settings_obj.elevenlabs_voice_id)
+                else "elevenlabs (unconfigured)"
+            )
+        elif settings_obj.voice_provider == "sarvam":
+            voice_name = "sarvam" if settings_obj.sarvam_api_key else "sarvam (unconfigured)"
+        elif settings_obj.elevenlabs_api_key and settings_obj.elevenlabs_voice_id:
+            voice_name = "elevenlabs+gemini" if settings_obj.gemini_api_key else "elevenlabs"
+        elif settings_obj.sarvam_api_key:
+            voice_name = "sarvam+gemini" if settings_obj.gemini_api_key else "sarvam"
+        elif settings_obj.gemini_api_key:
+            voice_name = "gemini"
+        else:
+            voice_name = "placeholder"
+
+        overall_ok = repo_ok and (storage_ok is not False)
         return HealthCheckResponse(
-            status="ok" if repo_ok else "degraded",
-            service=container.settings.app_name,
+            status="ok" if overall_ok else "degraded",
+            service=settings_obj.app_name,
             mode="api",
             timestamp=datetime.now(timezone.utc).isoformat(),
-            supabaseConfigured=container.settings.supabase_enabled,
+            supabaseConfigured=settings_obj.supabase_enabled,
+            databaseConnected=repo_ok,
+            storageBucketAccessible=storage_ok,
+            repository="supabase" if is_supabase else "in_memory",
+            providers=ProviderDiagnostics(
+                vision=vision_name,
+                translation=translation_name,
+                voice=voice_name,
+            ),
+            corsOrigins=settings_obj.cors_origins,
         )
 
     application.include_router(upload_router)
     application.include_router(prescriptions_router)
+    application.include_router(caregiver_router)
     application.include_router(verification_router)
     application.include_router(translation_router)
     application.include_router(audio_router)

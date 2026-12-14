@@ -111,11 +111,23 @@ export interface CaregiverPatientRecord {
   lastVisitDate: string;
 }
 
+export interface ProviderDiagnostics {
+  vision: string;
+  translation: string;
+  voice: string;
+}
+
 export interface HealthCheckResponse {
   status: 'ok' | 'degraded' | string;
   service: string;
   mode: 'api' | 'demo';
   timestamp?: string;
+  supabaseConfigured?: boolean;
+  databaseConnected?: boolean;
+  storageBucketAccessible?: boolean | null;
+  repository?: 'supabase' | 'in_memory' | string;
+  providers?: ProviderDiagnostics;
+  corsOrigins?: string[];
 }
 
 export interface UploadPrescriptionRequest {

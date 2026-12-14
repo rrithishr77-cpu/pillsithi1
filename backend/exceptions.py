@@ -61,6 +61,20 @@ class ProviderUnavailableError(PillSathiError):
     error_code = "provider_unavailable"
 
 
+class StorageAuthorizationError(PillSathiError):
+    """Raised when Supabase Storage/PostgREST rejects an operation due to RLS or invalid server credentials."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+    error_code = "storage_authorization_error"
+
+
+class StorageBucketNotFoundError(PillSathiError):
+    """Raised when the configured private Supabase Storage bucket does not exist or is inaccessible."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    error_code = "storage_bucket_not_found"
+
+
 class RepositoryError(PillSathiError):
     """Raised when persistence or Supabase operations fail."""
 

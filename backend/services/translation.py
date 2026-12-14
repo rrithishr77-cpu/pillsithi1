@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Protocol
 
@@ -332,6 +333,106 @@ class SarvamTranslationProvider:
         )
 
 
+class GeminiTranslationProvider:
+    """Translates verified English medication guidance into Indian languages via Gemini."""
+
+    provider_name = "gemini"
+
+    _LANGUAGE_NAMES: dict[LanguageCode, str] = {
+        "en": "English",
+        "ta": "Tamil",
+        "hi": "Hindi",
+        "bn": "Bengali",
+        "te": "Telugu",
+    }
+
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self._settings = settings
+        self._client = client
+
+    async def translate_medication(
+        self, med: MedicationItem, language: LanguageCode
+    ) -> LocalizedMedContent:
+        english = build_deterministic_localized_content(med, "en")
+        if language == "en":
+            return english
+        if not self._settings.gemini_api_key:
+            raise ProviderUnavailableError(
+                "Translation provider (Gemini) is unavailable: GEMINI_API_KEY is not configured.",
+                provider=self.provider_name,
+            )
+
+        target_name = self._LANGUAGE_NAMES[language]
+        prompt = (
+            f"Translate the following verified patient medication instructions from English into "
+            f"simple, natural, patient-friendly {target_name} for a low-literacy patient. "
+            "Preserve all numbers, dosages, and medicine strengths accurately. "
+            "Return ONLY a JSON object with keys instructionLine, foodLabel, and spokenScript.\n\n"
+            f"Medicine: {med.medicineName} {med.strength}\n"
+            f"instructionLine: {english.instructionLine}\n"
+            f"foodLabel: {english.foodLabel}\n"
+            f"spokenScript: {english.spokenScript}"
+        )
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._settings.gemini_model}:generateContent"
+        )
+        owns_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=self._settings.ai_timeout_seconds)
+        try:
+            response = await client.post(
+                endpoint,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self._settings.gemini_api_key,
+                },
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "responseMimeType": "application/json",
+                    },
+                },
+            )
+        except httpx.HTTPError as exc:
+            logger.error("Gemini translation transport error", extra={"error": str(exc)})
+            raise ProviderUnavailableError(
+                f"Translation provider (Gemini) request failed: {exc}",
+                provider=self.provider_name,
+            ) from exc
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        if response.status_code >= 400:
+            raise ProviderUnavailableError(
+                f"Translation provider (Gemini) returned HTTP {response.status_code}.",
+                provider=self.provider_name,
+            )
+
+        try:
+            payload = response.json()
+            text = str(payload["candidates"][0]["content"]["parts"][0]["text"]).strip()
+            if text.startswith("```"):
+                lines = text.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                text = "\n".join(lines).strip()
+            data = json.loads(text)
+            return LocalizedMedContent(
+                instructionLine=str(data["instructionLine"]).strip(),
+                foodLabel=str(data["foodLabel"]).strip(),
+                spokenScript=str(data["spokenScript"]).strip(),
+            )
+        except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ProviderUnavailableError(
+                "Translation provider (Gemini) returned an invalid translation payload.",
+                provider=self.provider_name,
+            ) from exc
+
+
 class DeterministicTranslationProvider:
     """Offline clinical phrasebook translator used only for synthetic demo mode."""
 
@@ -359,27 +460,39 @@ class TranslationService:
         settings: Settings,
         *,
         sarvam_provider: TranslationProvider | None = None,
+        gemini_provider: TranslationProvider | None = None,
         synthetic_provider: TranslationProvider | None = None,
     ) -> None:
         self._settings = settings
         self._sarvam = sarvam_provider or SarvamTranslationProvider(settings)
+        self._gemini = gemini_provider or GeminiTranslationProvider(settings)
         self._synthetic = synthetic_provider or DeterministicTranslationProvider(settings)
 
-    def _select_provider(self, record: PrescriptionRecord, language: LanguageCode) -> TranslationProvider:
+    def _select_candidates(
+        self, record: PrescriptionRecord, language: LanguageCode
+    ) -> list[TranslationProvider]:
         mode = self._settings.translation_provider
         if mode == "sarvam":
-            return self._sarvam
+            return [self._sarvam]
+        if mode == "gemini":
+            return [self._gemini]
         if mode == "synthetic_demo":
-            return self._synthetic
+            return [self._synthetic]
 
         # mode == "auto":
+        if language == "en":
+            return [self._synthetic]
+
+        candidates: list[TranslationProvider] = []
         if self._settings.sarvam_api_key:
-            return self._sarvam
-        if language == "en" or (self._settings.enable_synthetic_demo_data and record.isDemo):
-            return self._synthetic
-        if self._settings.enable_synthetic_demo_data:
-            return self._synthetic
-        return self._sarvam
+            candidates.append(self._sarvam)
+        if self._settings.gemini_api_key:
+            candidates.append(self._gemini)
+        if self._settings.enable_synthetic_demo_data or record.isDemo:
+            candidates.append(self._synthetic)
+        if not candidates:
+            candidates.append(self._sarvam)
+        return candidates
 
     async def translate_prescription(
         self,
@@ -392,8 +505,9 @@ class TranslationService:
                 "can be translated into a patient plan."
             )
 
-        provider = self._select_provider(record, language)
+        candidates = self._select_candidates(record, language)
         translated_meds: list[MedicationItem] = []
+        used_provider_name = candidates[0].provider_name
 
         for med in record.medications:
             existing = med.localized.get(language)
@@ -401,7 +515,21 @@ class TranslationService:
                 translated_meds.append(med.model_copy(deep=True))
                 continue
 
-            localized_entry = await provider.translate_medication(med, language)
+            localized_entry: LocalizedMedContent | None = None
+            for idx, provider in enumerate(candidates):
+                try:
+                    localized_entry = await provider.translate_medication(med, language)
+                    used_provider_name = provider.provider_name
+                    break
+                except ProviderUnavailableError as exc:
+                    if idx == len(candidates) - 1:
+                        raise
+                    logger.warning(
+                        "Translation provider unavailable in auto mode; trying next fallback",
+                        extra={"failed_provider": provider.provider_name, "error": exc.message},
+                    )
+
+            assert localized_entry is not None
             updated_localized = dict(med.localized)
             updated_localized[language] = localized_entry
             translated_meds.append(
@@ -413,7 +541,7 @@ class TranslationService:
             extra={
                 "prescription_id": record.id,
                 "language": language,
-                "provider": provider.provider_name,
+                "provider": used_provider_name,
                 "medication_count": len(translated_meds),
             },
         )

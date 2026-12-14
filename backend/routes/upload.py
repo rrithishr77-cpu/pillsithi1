@@ -84,7 +84,7 @@ async def upload_prescription(
                 else "Oakwood_Clinic_Handwritten_Rx.jpg"
             )
 
-    prescription_id = f"rx-{uuid4().hex[:10]}"
+    prescription_id = str(uuid4())
     uploaded_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     image_url = (
         SAMPLE_RX_IMAGE_DISCHARGE

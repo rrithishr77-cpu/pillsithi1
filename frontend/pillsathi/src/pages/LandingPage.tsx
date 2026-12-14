@@ -205,7 +205,7 @@ export function LandingPage() {
                 </p>
                 <div className="pt-2">
                   <Link
-                    to="/plan/rx-lakshmi-01"
+                    to="/plan"
                     className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0D7377] hover:underline"
                   >
                     View Sample Patient Plan

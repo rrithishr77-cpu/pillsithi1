@@ -250,9 +250,19 @@ export function AudioPlayerButton({
       </Button>
 
       {audioError && (
-        <p role="alert" className="text-xs font-medium text-[#B91C1C]">
-          {audioError}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#B91C1C]"
+        >
+          <span>{audioError}</span>
+          <button
+            type="button"
+            onClick={handleTogglePlay}
+            className="underline font-semibold hover:text-[#991B1B] cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
       )}
 
       {isPlaying && (

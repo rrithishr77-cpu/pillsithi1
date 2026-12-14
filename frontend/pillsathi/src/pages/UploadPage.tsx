@@ -6,6 +6,7 @@ import {
   FileImage,
   FileText,
   Loader2,
+  RefreshCw,
   ShieldAlert,
   Trash2,
   UploadCloud,
@@ -61,12 +62,14 @@ export function UploadPage() {
   const [patientName, setPatientName] = useState('');
   const [preferredLanguage, setPreferredLanguage] = useState<LanguageCode>('ta');
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [uploadedPrescriptionId, setUploadedPrescriptionId] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
   const [stageLabel, setStageLabel] = useState<'uploading' | 'extracting'>('uploading');
   const [progress, setProgress] = useState(0);
 
   const handleFileValidation = (file: File) => {
     setValidationError(null);
+    setUploadedPrescriptionId(null);
 
     const validation = validatePrescriptionFile(file);
     if (!validation.valid) {
@@ -106,6 +109,7 @@ export function UploadPage() {
 
   const loadSamplePrescription = (sampleType: 'rx_handwritten' | 'rx_discharge') => {
     setValidationError(null);
+    setUploadedPrescriptionId(null);
     if (sampleType === 'rx_handwritten') {
       setSelectedFile({
         name: 'Oakwood_Clinic_Handwritten_Rx.jpg',
@@ -130,6 +134,7 @@ export function UploadPage() {
       URL.revokeObjectURL(selectedFile.previewUrl);
     }
     setSelectedFile(null);
+    setUploadedPrescriptionId(null);
     setValidationError(null);
     setProgress(0);
     if (fileInputRef.current) {
@@ -147,27 +152,32 @@ export function UploadPage() {
 
     setValidationError(null);
     setIsExtracting(true);
-    setStageLabel('uploading');
-    setProgress(10);
+    setStageLabel(uploadedPrescriptionId ? 'extracting' : 'uploading');
+    setProgress(uploadedPrescriptionId ? 65 : 10);
 
     try {
-      const uploaded = await uploadPrescription(
-        {
-          file: selectedFile.file,
-          fileName: selectedFile.name,
-          fileSizeBytes: selectedFile.sizeBytes,
-          previewUrl: selectedFile.previewUrl,
-          preferredLanguage,
-          patientName,
-          sampleKey: selectedFile.sampleKey,
-        },
-        (pct) => setProgress(Math.min(60, Math.round(pct * 0.6)))
-      );
+      let targetId = uploadedPrescriptionId;
+      if (!targetId) {
+        const uploaded = await uploadPrescription(
+          {
+            file: selectedFile.file,
+            fileName: selectedFile.name,
+            fileSizeBytes: selectedFile.sizeBytes,
+            previewUrl: selectedFile.previewUrl,
+            preferredLanguage,
+            patientName,
+            sampleKey: selectedFile.sampleKey,
+          },
+          (pct) => setProgress(Math.min(60, Math.round(pct * 0.6)))
+        );
+        targetId = uploaded.id;
+        setUploadedPrescriptionId(targetId);
+      }
 
       setStageLabel('extracting');
       setProgress(75);
 
-      const extracted = await extractPrescription(uploaded.id);
+      const extracted = await extractPrescription(targetId);
       setProgress(100);
 
       addOrUpdatePrescription(extracted);
@@ -301,10 +311,24 @@ export function UploadPage() {
               {validationError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-sm text-[#B91C1C]"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-sm text-[#B91C1C]"
                 >
-                  <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-                  <span>{validationError}</span>
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>{validationError}</span>
+                  </div>
+                  {selectedFile && !isExtracting && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleExtractPrescription}
+                      className="border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      {uploadedPrescriptionId ? 'Retry Extraction' : 'Retry'}
+                    </Button>
+                  )}
                 </div>
               )}
 

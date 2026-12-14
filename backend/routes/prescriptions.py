@@ -9,11 +9,37 @@ from fastapi import APIRouter, Depends
 
 from backend.dependencies import AppContainer, get_container
 from backend.exceptions import PrescriptionNotFoundError
-from backend.schemas.prescription import PrescriptionRecord
+from backend.schemas.prescription import (
+    CaregiverOverviewResponse,
+    PrescriptionRecord,
+    UpdateLanguageRequest,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/prescriptions", tags=["Prescriptions"])
+caregiver_router = APIRouter(prefix="/api/caregiver", tags=["Caregiver"])
+
+
+@router.get("", response_model=list[PrescriptionRecord])
+async def list_prescriptions(
+    container: Annotated[AppContainer, Depends(get_container)],
+) -> list[PrescriptionRecord]:
+    """List all stored prescriptions ordered by most recent first."""
+    return await container.repository.list_prescriptions()
+
+
+@caregiver_router.get("/overview", response_model=CaregiverOverviewResponse)
+async def get_caregiver_overview(
+    container: Annotated[AppContainer, Depends(get_container)],
+) -> CaregiverOverviewResponse:
+    """Return stored patients and prescriptions for the Caregiver Dashboard."""
+    prescriptions = await container.repository.list_prescriptions()
+    patients = await container.repository.list_patients(prescriptions)
+    return CaregiverOverviewResponse(
+        patients=patients,
+        prescriptions=prescriptions,
+    )
 
 
 @router.post("/{prescription_id}/extract", response_model=PrescriptionRecord)
@@ -62,3 +88,15 @@ async def get_patient_medication_plan(
 
     verified_data = await container.repository.get_verified_data(prescription_id)
     return container.plan_builder.build_plan(record, verified_data)
+
+
+@router.patch("/{prescription_id}/language", response_model=PrescriptionRecord)
+async def update_prescription_language(
+    prescription_id: str,
+    payload: UpdateLanguageRequest,
+    container: Annotated[AppContainer, Depends(get_container)],
+) -> PrescriptionRecord:
+    """Persist updated preferred language for a prescription and its patient."""
+    return await container.repository.update_preferred_language(
+        prescription_id, payload.language
+    )

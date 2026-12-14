@@ -7,6 +7,7 @@ import {
   Languages,
   Loader2,
   Lock,
+  RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
 import { Button } from '@/src/components/ui/button';
@@ -33,10 +34,10 @@ import {
 import { usePrescriptions } from '@/src/context/PrescriptionContext';
 import {
   fetchPatientMedicationPlan,
+  fetchPrescription,
   generateAudio,
   translatePrescription,
 } from '@/src/services/api';
-import { DEMO_CONFIG } from '@/src/config/demoConfig';
 import { parseApiError } from '@/src/lib/validation';
 import {
   LanguageCode,
@@ -52,6 +53,8 @@ export function PatientPlanPage() {
     activePrescriptionId,
     addOrUpdatePrescription,
     updateLanguagePreference,
+    isDemoMode,
+    isLoadingOverview,
   } = usePrescriptions();
 
   const defaultVerified =
@@ -62,6 +65,8 @@ export function PatientPlanPage() {
       : prescriptions.find((p) => p.id === activePrescriptionId)) ||
     defaultVerified;
 
+  const targetId = id || contextRecord?.id;
+
   const [record, setRecord] = useState<PrescriptionRecord | undefined>(
     contextRecord
   );
@@ -71,45 +76,73 @@ export function PatientPlanPage() {
   const [isLoadingPlan, setIsLoadingPlan] = useState(false);
   const [isTranslating, setIsTranslating] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [pendingLanguage, setPendingLanguage] = useState<LanguageCode | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
-    setRecord(contextRecord);
-    if (contextRecord) {
-      setSelectedLang(contextRecord.preferredLanguage);
-    }
-  }, [contextRecord]);
-
-  useEffect(() => {
-    const targetId = id || contextRecord?.id;
-    if (!targetId) return;
-
-    if (!DEMO_CONFIG.isExplicitDemoEnabled) {
-      let cancelled = false;
-      setIsLoadingPlan(true);
+    if (isDemoMode) {
+      setRecord(contextRecord);
+      if (contextRecord) {
+        setSelectedLang(contextRecord.preferredLanguage);
+      }
       setApiError(null);
-
-      fetchPatientMedicationPlan(targetId)
-        .then((planRecord) => {
-          if (cancelled) return;
-          setRecord(planRecord);
-          setSelectedLang(planRecord.preferredLanguage);
-          addOrUpdatePrescription(planRecord);
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          setApiError(parseApiError(err).message);
-        })
-        .finally(() => {
-          if (!cancelled) setIsLoadingPlan(false);
-        });
-
-      return () => {
-        cancelled = true;
-      };
+      setIsLoadingPlan(false);
+      return;
     }
-  }, [id]);
+  }, [isDemoMode, contextRecord]);
 
-  if (isLoadingPlan) {
+  useEffect(() => {
+    if (isDemoMode || !targetId) {
+      if (!isDemoMode && !isLoadingOverview && !targetId) {
+        setRecord(undefined);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingPlan(true);
+    setApiError(null);
+    setTranslateError(null);
+
+    fetchPatientMedicationPlan(targetId)
+      .then((planRecord) => {
+        if (cancelled) return;
+        setRecord(planRecord);
+        setSelectedLang(planRecord.preferredLanguage);
+        addOrUpdatePrescription(planRecord);
+      })
+      .catch(async (err) => {
+        if (cancelled) return;
+        const parsed = parseApiError(err);
+        // If blocked by 403 verification gate, fetch the unverified record so we render the explicit Verification Gate UI
+        if (parsed.statusCode === 403) {
+          try {
+            const unverified = await fetchPrescription(targetId);
+            if (!cancelled) {
+              setRecord(unverified);
+              addOrUpdatePrescription(unverified);
+              setApiError(null);
+              return;
+            }
+          } catch {
+            // Fall through to show the 403 error card if fetching record also fails
+          }
+        }
+        if (!cancelled) {
+          setApiError(parsed.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingPlan(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, targetId, isLoadingOverview, reloadTick]);
+
+  if (isLoadingPlan || (!isDemoMode && !id && isLoadingOverview)) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-16 flex flex-col items-center gap-3 text-center">
         <Loader2 className="h-8 w-8 animate-spin text-[#0D7377]" aria-hidden="true" />
@@ -120,7 +153,7 @@ export function PatientPlanPage() {
     );
   }
 
-  if (apiError && !DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (apiError && !isDemoMode) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-12 sm:px-6">
         <Card className="border-[#FECACA] bg-[#FEF2F2]">
@@ -138,10 +171,17 @@ export function PatientPlanPage() {
               </div>
             </div>
             <div className="flex flex-wrap gap-3">
-              {id && (
+              <Button
+                variant="outline"
+                onClick={() => setReloadTick((t) => t + 1)}
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                Retry
+              </Button>
+              {targetId && (
                 <Button
                   variant="default"
-                  onClick={() => navigate(`/verify/${id}`)}
+                  onClick={() => navigate(`/verify/${targetId}`)}
                 >
                   Open Verification Dashboard
                 </Button>
@@ -181,24 +221,30 @@ export function PatientPlanPage() {
   const strings = PATIENT_PLAN_TRANSLATIONS[activeLanguage];
 
   const handleLanguageChange = async (lang: LanguageCode) => {
-    setApiError(null);
-    setSelectedLang(lang);
-    updateLanguagePreference(record.id, lang);
+    setTranslateError(null);
+    setPendingLanguage(lang);
 
     if (!isPrescriptionApproved(record)) return;
 
     setIsTranslating(true);
     try {
       const translated = await translatePrescription(record.id, lang, record);
+      if (!isDemoMode) {
+        await updateLanguagePreference(record.id, lang).catch(() => {});
+      } else {
+        await updateLanguagePreference(record.id, lang);
+      }
       const updatedRecord: PrescriptionRecord = {
         ...record,
         preferredLanguage: lang,
         medications: translated.medications,
       };
       setRecord(updatedRecord);
+      setSelectedLang(lang);
+      setPendingLanguage(null);
       addOrUpdatePrescription(updatedRecord);
     } catch (err) {
-      setApiError(parseApiError(err).message);
+      setTranslateError(parseApiError(err).message);
     } finally {
       setIsTranslating(false);
     }
@@ -342,13 +388,27 @@ export function PatientPlanPage() {
           </div>
         </div>
 
-        {apiError && (
+        {translateError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-sm text-[#B91C1C]"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-sm text-[#B91C1C]"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{apiError}</span>
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{translateError}</span>
+            </div>
+            {pendingLanguage && !isTranslating && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => handleLanguageChange(pendingLanguage)}
+                className="border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry Translation
+              </Button>
+            )}
           </div>
         )}
 

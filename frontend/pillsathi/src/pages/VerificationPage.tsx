@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Eye,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   ZoomIn,
 } from 'lucide-react';
@@ -32,13 +33,16 @@ import {
 import { VerificationBadge } from '@/src/components/shared/VerificationBadge';
 import { SafeImage } from '@/src/components/shared/SafeImage';
 import { usePrescriptions } from '@/src/context/PrescriptionContext';
-import { fetchPrescription, verifyPrescription } from '@/src/services/api';
+import {
+  extractPrescription,
+  fetchPrescription,
+  verifyPrescription,
+} from '@/src/services/api';
 import {
   BackendFieldError,
   parseApiError,
   validateVerificationForm,
 } from '@/src/lib/validation';
-import { DEMO_CONFIG } from '@/src/config/demoConfig';
 import {
   FoodInstruction,
   MedicationFieldKey,
@@ -66,9 +70,11 @@ export function VerificationPage() {
     activePrescriptionId,
     setActivePrescriptionId,
     addOrUpdatePrescription,
+    isDemoMode,
+    isLoadingOverview,
   } = usePrescriptions();
 
-  const targetId = id || activePrescriptionId;
+  const targetId = id || activePrescriptionId || prescriptions[0]?.id;
   const sourceRecord =
     prescriptions.find((p) => p.id === targetId) || prescriptions[0];
 
@@ -79,7 +85,9 @@ export function VerificationPage() {
   const [reviewerNotes, setReviewerNotes] = useState('');
   const [confirmedChecked, setConfirmedChecked] = useState(false);
   const [isLoadingRecord, setIsLoadingRecord] = useState(false);
+  const [isRunningExtraction, setIsRunningExtraction] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backendFieldErrors, setBackendFieldErrors] = useState<BackendFieldError[]>([]);
@@ -90,9 +98,9 @@ export function VerificationPage() {
     setErrorMsg(null);
     setBackendFieldErrors([]);
 
-    if (!DEMO_CONFIG.isExplicitDemoEnabled && id) {
+    if (!isDemoMode && targetId) {
       setIsLoadingRecord(true);
-      fetchPrescription(id)
+      fetchPrescription(targetId)
         .then((fetched) => {
           if (cancelled) return;
           setDraft(structuredClone(fetched));
@@ -123,14 +131,16 @@ export function VerificationPage() {
       if (sourceRecord.verifiedBy) {
         setReviewerName(sourceRecord.verifiedBy);
       }
+    } else {
+      setDraft(null);
     }
 
     return () => {
       cancelled = true;
     };
-  }, [id, sourceRecord?.id]);
+  }, [id, targetId, isDemoMode, reloadTick]);
 
-  if (isLoadingRecord) {
+  if (isLoadingRecord || (!isDemoMode && !id && isLoadingOverview)) {
     return (
       <div className="mx-auto max-w-4xl px-4 py-16 flex flex-col items-center gap-3 text-center">
         <Loader2 className="h-8 w-8 animate-spin text-[#0D7377]" aria-hidden="true" />
@@ -150,8 +160,9 @@ export function VerificationPage() {
               Unable to Load Prescription
             </h1>
             <p className="text-sm text-[#0F2744]">{loadError}</p>
-            <div className="flex gap-3">
-              <Button variant="outline" onClick={() => navigate(0)}>
+            <div className="flex flex-wrap gap-3">
+              <Button variant="outline" onClick={() => setReloadTick((t) => t + 1)}>
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
                 Retry
               </Button>
               <Button variant="teal" onClick={() => navigate('/upload')}>
@@ -253,6 +264,24 @@ export function VerificationPage() {
       };
     });
     setConfirmedChecked(false);
+  };
+
+  const handleRunExtraction = async () => {
+    setErrorMsg(null);
+    setBackendFieldErrors([]);
+    setIsRunningExtraction(true);
+    try {
+      const extracted = await extractPrescription(draft.id);
+      setDraft(structuredClone(extracted));
+      addOrUpdatePrescription(extracted);
+      setConfirmedChecked(false);
+    } catch (err) {
+      const apiErr = parseApiError(err);
+      setErrorMsg(apiErr.message);
+      setBackendFieldErrors(apiErr.fieldErrors);
+    } finally {
+      setIsRunningExtraction(false);
+    }
   };
 
   const uncertainCount = draft.medications.reduce((acc, med) => {
@@ -474,6 +503,41 @@ export function VerificationPage() {
 
         {/* Right: Extracted Editable Medication Fields */}
         <div className="lg:col-span-7 space-y-6">
+          {draft.medications.length === 0 && (
+            <Card className="border-[#FDE68A] bg-[#FFFBEB]">
+              <CardContent className="p-6 space-y-4">
+                <div className="space-y-1">
+                  <h2 className="font-display text-lg font-bold text-[#0F2744]">
+                    Pending AI Extraction
+                  </h2>
+                  <p className="text-sm text-[#475569]">
+                    This prescription image has been uploaded, but structured
+                    medications have not been extracted yet. Run AI extraction
+                    before completing clinician verification.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="teal"
+                  disabled={isRunningExtraction}
+                  onClick={handleRunExtraction}
+                >
+                  {isRunningExtraction ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      Running Extraction...
+                    </>
+                  ) : (
+                    <>
+                      Run AI Extraction
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </>
+                  )}
+                </Button>
+              </CardContent>
+            </Card>
+          )}
+
           {draft.medications.map((med, index) => {
             const renderUncertaintyNote = (key: MedicationFieldKey) => {
               const info = med.uncertainty[key];
@@ -817,9 +881,26 @@ export function VerificationPage() {
               {errorMsg && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-sm text-[#B91C1C] space-y-1"
+                  className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-sm text-[#B91C1C] space-y-2"
                 >
-                  <p className="font-medium">{errorMsg}</p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-medium">{errorMsg}</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isSubmitting || isRunningExtraction}
+                      onClick={
+                        draft.medications.length === 0
+                          ? handleRunExtraction
+                          : handleApprove
+                      }
+                      className="border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      Retry
+                    </Button>
+                  </div>
                   {backendFieldErrors.length > 0 && (
                     <ul className="list-disc pl-5 text-xs">
                       {backendFieldErrors.map((fe, i) => (

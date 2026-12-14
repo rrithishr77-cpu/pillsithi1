@@ -13,9 +13,15 @@ from backend.config import Settings
 from backend.database.repository import SupabasePrescriptionRepository, UploadRecord
 from backend.exceptions import ProviderUnavailableError, RepositoryError
 from backend.main import create_app
-from backend.services.translation import SarvamTranslationProvider
+from backend.schemas.prescription import GenerateAudioRequest
+from backend.services.translation import SarvamTranslationProvider, TranslationService
 from backend.services.vision import GeminiVisionProvider
-from backend.services.voice import ElevenLabsVoiceProvider
+from backend.services.voice import (
+    ElevenLabsVoiceProvider,
+    GeminiVoiceProvider,
+    SarvamVoiceProvider,
+    VoiceService,
+)
 
 
 def _make_sample_verify_payload(medications: list[dict], *, confirmed: bool = True, verified_by: str = "Dr. K. Raghavan") -> dict:
@@ -263,7 +269,13 @@ def test_live_providers_fail_loudly_when_upstream_unavailable(tmp_path: Path) ->
                 await gemini.extract(upload)
 
             sarvam = SarvamTranslationProvider(settings, client=mock_client)
-            app = create_app(Settings(local_upload_dir=tmp_path / "u2"))
+            app = create_app(
+                Settings(
+                    local_upload_dir=tmp_path / "u2",
+                    supabase_url="",
+                    supabase_service_role_key="",
+                )
+            )
             med = app.state.container.repository._prescriptions["rx-lakshmi-01"].medications[0]
             with pytest.raises(ProviderUnavailableError):
                 await sarvam.translate_medication(med, "ta")
@@ -279,6 +291,119 @@ def test_live_providers_fail_loudly_when_upstream_unavailable(tmp_path: Path) ->
 
             repo = SupabasePrescriptionRepository(settings, client=mock_client)
             with pytest.raises(RepositoryError):
-                await repo.get_prescription("rx-1")
+                await repo.get_prescription("00000000-0000-0000-0000-000000000001")
 
     asyncio.run(_run_checks())
+
+
+def test_caregiver_overview_and_language_persistence(client: TestClient) -> None:
+    health = client.get("/api/health").json()
+    assert health["databaseConnected"] is True
+    assert health["repository"] == "in_memory"
+    assert health["providers"]["vision"] == "gemini (unconfigured)"
+    assert "http://localhost:3000" in health["corsOrigins"]
+
+    overview_resp = client.get("/api/caregiver/overview")
+    assert overview_resp.status_code == 200
+    overview = overview_resp.json()
+    assert len(overview["prescriptions"]) >= 3
+    assert len(overview["patients"]) >= 3
+
+    list_resp = client.get("/api/prescriptions")
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()) == len(overview["prescriptions"])
+
+    patch_resp = client.patch(
+        "/api/prescriptions/rx-lakshmi-01/language",
+        json={"language": "hi"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["preferredLanguage"] == "hi"
+
+    fetched = client.get("/api/prescriptions/rx-lakshmi-01").json()
+    assert fetched["preferredLanguage"] == "hi"
+
+
+def test_auto_voice_and_translation_fallback_to_gemini_and_wav(tmp_path: Path) -> None:
+    import base64
+
+    settings = Settings(
+        local_upload_dir=tmp_path / "uploads",
+        gemini_api_key="test-gemini",
+        sarvam_api_key="bad-sarvam",
+        elevenlabs_api_key="bad-el",
+        elevenlabs_voice_id="voice-1",
+        supabase_url="",
+        supabase_service_role_key="",
+    )
+    pcm_b64 = base64.b64encode(b"\x00\x01" * 160).decode("ascii")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if "elevenlabs" in str(request.url):
+            return httpx.Response(401, json={"detail": "invalid key"})
+        if "sarvam" in str(request.url):
+            return httpx.Response(403, json={"error": "invalid key"})
+        if "preview-tts" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                            "data": pcm_b64,
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"instructionLine":"सुबह 1 गोली लें","foodLabel":"खाने के बाद","spokenScript":"सुबह 1 गोली लें"}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def _run() -> None:
+        app = create_app(settings)
+        record = app.state.container.repository._prescriptions["rx-lakshmi-01"]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as mock_client:
+            voice_svc = VoiceService(
+                settings,
+                elevenlabs_provider=ElevenLabsVoiceProvider(settings, client=mock_client),
+                sarvam_provider=SarvamVoiceProvider(settings, client=mock_client),
+                gemini_provider=GeminiVoiceProvider(settings, client=mock_client),
+            )
+            audio = await voice_svc.generate_audio(
+                record, GenerateAudioRequest(language="en", text="Take 1 tablet.")
+            )
+            assert audio.isPlaceholderAudio is False
+            assert audio.audioUrl is not None
+            assert audio.audioUrl.startswith("data:audio/wav;base64,")
+            wav_bytes = base64.b64decode(audio.audioUrl.split(",", 1)[1])
+            assert wav_bytes[:4] == b"RIFF"
+
+            trans_svc = TranslationService(
+                settings,
+                sarvam_provider=SarvamTranslationProvider(settings, client=mock_client),
+            )
+            assert trans_svc._select_candidates(record, "hi")[0].provider_name == "sarvam"
+            assert trans_svc._select_candidates(record, "hi")[1].provider_name == "gemini"
+
+    asyncio.run(_run())

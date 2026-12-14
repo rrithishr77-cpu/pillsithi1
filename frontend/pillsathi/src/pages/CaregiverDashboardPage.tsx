@@ -1,10 +1,13 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowRight,
   FileCheck2,
+  Loader2,
   Lock,
   Plus,
+  RefreshCw,
   Search,
   Users,
 } from 'lucide-react';
@@ -21,6 +24,7 @@ import {
 import { VerificationBadge } from '@/src/components/shared/VerificationBadge';
 import { usePrescriptions } from '@/src/context/PrescriptionContext';
 import { getLanguageOption, SUPPORTED_LANGUAGES } from '@/src/data/translations';
+import { parseApiError } from '@/src/lib/validation';
 import { LanguageCode, isPrescriptionApproved } from '@/src/types/prescription';
 import { cn } from '@/src/lib/utils';
 
@@ -32,10 +36,28 @@ export function CaregiverDashboardPage() {
     prescriptions,
     patients,
     updateLanguagePreference,
+    isLoadingOverview,
+    overviewError,
+    refreshOverview,
+    isDemoMode,
   } = usePrescriptions();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [updatingLangId, setUpdatingLangId] = useState<string | null>(null);
+  const [langError, setLangError] = useState<string | null>(null);
+
+  const handleLanguageSelect = async (rxId: string, lang: LanguageCode) => {
+    setLangError(null);
+    setUpdatingLangId(rxId);
+    try {
+      await updateLanguagePreference(rxId, lang);
+    } catch (err) {
+      setLangError(parseApiError(err).message);
+    } finally {
+      setUpdatingLangId(null);
+    }
+  };
 
   const verifiedCount = prescriptions.filter((p) =>
     isPrescriptionApproved(p)
@@ -78,11 +100,74 @@ export function CaregiverDashboardPage() {
           </p>
         </div>
 
-        <Button variant="teal" onClick={() => navigate('/upload')}>
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          Upload New Prescription
-        </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          {!isDemoMode && (
+            <Button
+              variant="outline"
+              onClick={() => refreshOverview()}
+              disabled={isLoadingOverview}
+            >
+              <RefreshCw
+                className={cn('h-4 w-4', isLoadingOverview && 'animate-spin')}
+                aria-hidden="true"
+              />
+              Refresh
+            </Button>
+          )}
+          <Button variant="teal" onClick={() => navigate('/upload')}>
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            Upload New Prescription
+          </Button>
+        </div>
       </div>
+
+      {overviewError && (
+        <div
+          role="alert"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-sm text-[#B91C1C]"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+            <span>{overviewError}</span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => refreshOverview()}
+            className="border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {langError && (
+        <div
+          role="alert"
+          className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-sm text-[#B91C1C]"
+        >
+          <span>Could not update language preference: {langError}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setLangError(null)}
+            className="text-[#B91C1C]"
+          >
+            Dismiss
+          </Button>
+        </div>
+      )}
+
+      {isLoadingOverview && prescriptions.length === 0 ? (
+        <div className="py-16 flex flex-col items-center gap-3 text-center">
+          <Loader2 className="h-8 w-8 animate-spin text-[#0D7377]" aria-hidden="true" />
+          <p className="text-base font-medium text-[#0F2744]">
+            Loading stored prescriptions and patient records...
+          </p>
+        </div>
+      ) : (
+        <>
 
       {/* Summary Strip */}
       <div className="mb-8 grid gap-4 sm:grid-cols-3">
@@ -254,7 +339,24 @@ export function CaregiverDashboardPage() {
           </CardHeader>
 
           <CardContent className="p-0">
-            {filteredPrescriptions.length === 0 ? (
+            {prescriptions.length === 0 ? (
+              <div className="p-12 text-center space-y-3">
+                <p className="font-display text-base font-semibold text-[#0F2744]">
+                  No prescriptions stored yet
+                </p>
+                <p className="text-sm text-[#475569]">
+                  Upload a prescription image to begin AI extraction and
+                  clinician verification.
+                </p>
+                <Button
+                  variant="teal"
+                  size="sm"
+                  onClick={() => navigate('/upload')}
+                >
+                  Upload Prescription
+                </Button>
+              </div>
+            ) : filteredPrescriptions.length === 0 ? (
               <div className="p-12 text-center space-y-3">
                 <p className="font-display text-base font-semibold text-[#0F2744]">
                   No matching prescriptions found
@@ -322,8 +424,9 @@ export function CaregiverDashboardPage() {
                             <div className="w-40">
                               <Select
                                 value={rx.preferredLanguage}
+                                disabled={updatingLangId === rx.id}
                                 onValueChange={(val) =>
-                                  updateLanguagePreference(
+                                  handleLanguageSelect(
                                     rx.id,
                                     val as LanguageCode
                                   )
@@ -386,6 +489,8 @@ export function CaregiverDashboardPage() {
           </CardContent>
         </Card>
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -1,8 +1,18 @@
 import axios from 'axios';
-import { DEMO_CONFIG } from '@/src/config/demoConfig';
-import { ApiServiceError, parseApiError } from '@/src/lib/validation';
+import { DEMO_CONFIG, isRuntimeDemoModeEnabled } from '@/src/config/demoConfig';
+import {
+  ApiServiceError,
+  parseApiError,
+  validateAudioGuidanceResponse,
+  validateCaregiverOverviewResponse,
+  validateHealthCheckResponse,
+  validatePrescriptionRecord,
+  validateTranslatedPlanResponse,
+  validateUploadPrescriptionResponse,
+} from '@/src/lib/validation';
 import {
   AudioGuidanceResponse,
+  CaregiverOverviewResponse,
   GenerateAudioRequest,
   HealthCheckResponse,
   LanguageCode,
@@ -16,6 +26,7 @@ import {
 } from '@/src/types/prescription';
 import {
   DEMO_SYNTHETIC_PRESCRIPTION,
+  INITIAL_CAREGIVER_PATIENTS,
   INITIAL_PRESCRIPTIONS,
   SAMPLE_RX_IMAGE_DISCHARGE,
   SAMPLE_RX_IMAGE_HANDWRITTEN,
@@ -25,24 +36,31 @@ import { getLocalizedMedicationContent } from '@/src/data/translations';
 /**
  * Single typed Axios API client configured via VITE_API_BASE_URL.
  * Exact planned FastAPI routes:
- *  - GET  /api/health
- *  - POST /api/prescriptions/upload
- *  - POST /api/prescriptions/{id}/extract
- *  - GET  /api/prescriptions/{id}
- *  - POST /api/prescriptions/{id}/verify
- *  - POST /api/prescriptions/{id}/translate
- *  - POST /api/prescriptions/{id}/audio
- *  - GET  /api/prescriptions/{id}/plan
+ *  - GET   /api/health
+ *  - GET   /api/caregiver/overview
+ *  - GET   /api/prescriptions
+ *  - POST  /api/prescriptions/upload
+ *  - POST  /api/prescriptions/{id}/extract
+ *  - GET   /api/prescriptions/{id}
+ *  - PATCH /api/prescriptions/{id}/language
+ *  - POST  /api/prescriptions/{id}/verify
+ *  - POST  /api/prescriptions/{id}/translate
+ *  - POST  /api/prescriptions/{id}/audio
+ *  - GET   /api/prescriptions/{id}/plan
  *
  * No Gemini, Sarvam, or ElevenLabs API keys are ever referenced in frontend code.
  */
 export const apiClient = axios.create({
   baseURL: DEMO_CONFIG.apiBaseUrl,
-  timeout: 20000,
+  timeout: 45000,
   headers: {
     'Content-Type': 'application/json',
   },
 });
+
+export interface ApiCallOptions {
+  forceDemo?: boolean;
+}
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -53,10 +71,10 @@ const demoUploadRegistry = new Map<string, UploadPrescriptionRequest>();
  * 1. Health Check — GET /api/health
  */
 export async function checkHealth(): Promise<HealthCheckResponse> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled()) {
     try {
-      const response = await apiClient.get<HealthCheckResponse>('/api/health');
-      return response.data;
+      const response = await apiClient.get<unknown>('/api/health');
+      return validateHealthCheckResponse(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -68,7 +86,67 @@ export async function checkHealth(): Promise<HealthCheckResponse> {
     service: 'pillsathi-demo-mode',
     mode: 'demo',
     timestamp: new Date().toISOString(),
+    repository: 'synthetic_demo',
+    providers: {
+      vision: 'synthetic_demo',
+      translation: 'synthetic_demo',
+      voice: 'placeholder',
+    },
   };
+}
+
+/**
+ * 1b. Caregiver Overview — GET /api/caregiver/overview
+ */
+export async function fetchCaregiverOverview(): Promise<CaregiverOverviewResponse> {
+  if (!isRuntimeDemoModeEnabled()) {
+    try {
+      const response = await apiClient.get<unknown>('/api/caregiver/overview');
+      return validateCaregiverOverviewResponse(response.data);
+    } catch (error) {
+      throw parseApiError(error);
+    }
+  }
+
+  await delay(120);
+  return {
+    patients: structuredClone(INITIAL_CAREGIVER_PATIENTS),
+    prescriptions: [
+      ...structuredClone(INITIAL_PRESCRIPTIONS),
+      structuredClone(DEMO_SYNTHETIC_PRESCRIPTION),
+    ],
+  };
+}
+
+/**
+ * 1c. Update Preferred Language — PATCH /api/prescriptions/{id}/language
+ */
+export async function updatePrescriptionLanguage(
+  prescriptionId: string,
+  language: LanguageCode
+): Promise<PrescriptionRecord> {
+  if (!isRuntimeDemoModeEnabled()) {
+    try {
+      const response = await apiClient.patch<unknown>(
+        `/api/prescriptions/${encodeURIComponent(prescriptionId)}/language`,
+        { language }
+      );
+      return validatePrescriptionRecord(response.data);
+    } catch (error) {
+      throw parseApiError(error);
+    }
+  }
+
+  await delay(80);
+  const found = [...INITIAL_PRESCRIPTIONS, DEMO_SYNTHETIC_PRESCRIPTION].find(
+    (rx) => rx.id === prescriptionId
+  );
+  if (!found) {
+    throw new ApiServiceError(`Prescription "${prescriptionId}" not found.`, {
+      statusCode: 404,
+    });
+  }
+  return { ...structuredClone(found), preferredLanguage: language };
 }
 
 /**
@@ -78,7 +156,7 @@ export async function uploadPrescription(
   payload: UploadPrescriptionRequest,
   onProgress?: (percent: number) => void
 ): Promise<UploadPrescriptionResponse> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled()) {
     try {
       const formData = new FormData();
       if (payload.file) {
@@ -93,7 +171,7 @@ export async function uploadPrescription(
         formData.append('sample_key', payload.sampleKey);
       }
 
-      const response = await apiClient.post<UploadPrescriptionResponse>(
+      const response = await apiClient.post<unknown>(
         '/api/prescriptions/upload',
         formData,
         {
@@ -106,11 +184,7 @@ export async function uploadPrescription(
         }
       );
 
-      return {
-        ...response.data,
-        verified: false,
-        status: 'pending_verification',
-      };
+      return validateUploadPrescriptionResponse(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -143,16 +217,18 @@ export async function uploadPrescription(
 export async function extractPrescription(
   prescriptionId: string
 ): Promise<PrescriptionRecord> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled()) {
     try {
-      const response = await apiClient.post<PrescriptionRecord>(
+      const response = await apiClient.post<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/extract`
       );
-      return {
-        ...response.data,
-        verified: false,
-        status: response.data.status || 'pending_verification',
-      };
+      const validated = validatePrescriptionRecord(response.data);
+      if (validated.verified || validated.status === 'verified') {
+        throw new ApiServiceError(
+          'Safety contract violation: extracted prescription must start pending verification.'
+        );
+      }
+      return validated;
     } catch (error) {
       throw parseApiError(error);
     }
@@ -287,12 +363,12 @@ export async function extractPrescription(
 export async function fetchPrescription(
   prescriptionId: string
 ): Promise<PrescriptionRecord> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled()) {
     try {
-      const response = await apiClient.get<PrescriptionRecord>(
+      const response = await apiClient.get<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}`
       );
-      return response.data;
+      return validatePrescriptionRecord(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -315,7 +391,8 @@ export async function fetchPrescription(
 export async function verifyPrescription(
   prescriptionId: string,
   payload: VerificationConfirmRequest,
-  demoBaseRecord?: PrescriptionRecord
+  demoBaseRecord?: PrescriptionRecord,
+  options?: ApiCallOptions
 ): Promise<PrescriptionRecord> {
   if (!payload.confirmed) {
     throw new ApiServiceError(
@@ -324,13 +401,13 @@ export async function verifyPrescription(
     );
   }
 
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled() && !options?.forceDemo) {
     try {
-      const response = await apiClient.post<PrescriptionRecord>(
+      const response = await apiClient.post<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/verify`,
         payload
       );
-      return response.data;
+      return validatePrescriptionRecord(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -384,15 +461,16 @@ export async function verifyPrescription(
 export async function translatePrescription(
   prescriptionId: string,
   language: LanguageCode,
-  demoRecord?: PrescriptionRecord
+  demoRecord?: PrescriptionRecord,
+  options?: ApiCallOptions
 ): Promise<TranslatedPlanResponse> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled() && !options?.forceDemo) {
     try {
-      const response = await apiClient.post<TranslatedPlanResponse>(
+      const response = await apiClient.post<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/translate`,
         { language }
       );
-      return response.data;
+      return validateTranslatedPlanResponse(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -441,15 +519,16 @@ export async function translatePrescription(
 export async function generateAudio(
   prescriptionId: string,
   payload: GenerateAudioRequest,
-  demoRecord?: PrescriptionRecord
+  demoRecord?: PrescriptionRecord,
+  options?: ApiCallOptions
 ): Promise<AudioGuidanceResponse> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled() && !options?.forceDemo) {
     try {
-      const response = await apiClient.post<AudioGuidanceResponse>(
+      const response = await apiClient.post<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/audio`,
         payload
       );
-      return response.data;
+      return validateAudioGuidanceResponse(response.data);
     } catch (error) {
       throw parseApiError(error);
     }
@@ -505,20 +584,22 @@ export async function generateAudio(
  */
 export async function fetchPatientMedicationPlan(
   prescriptionId: string,
-  demoRecord?: PrescriptionRecord
+  demoRecord?: PrescriptionRecord,
+  options?: ApiCallOptions
 ): Promise<PrescriptionRecord> {
-  if (!DEMO_CONFIG.isExplicitDemoEnabled) {
+  if (!isRuntimeDemoModeEnabled() && !options?.forceDemo) {
     try {
-      const response = await apiClient.get<PrescriptionRecord>(
+      const response = await apiClient.get<unknown>(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/plan`
       );
-      if (!isPrescriptionApproved(response.data)) {
+      const validated = validatePrescriptionRecord(response.data);
+      if (!isPrescriptionApproved(validated)) {
         throw new ApiServiceError(
           'Patient medication plan requires verified=true and status="verified".',
           { statusCode: 403 }
         );
       }
-      return response.data;
+      return validated;
     } catch (error) {
       throw parseApiError(error);
     }

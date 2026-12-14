@@ -149,6 +149,14 @@ class VerifiedPrescriptionRecord(BaseModel):
     prescriptionSnapshot: PrescriptionRecord
 
 
+class ProviderDiagnostics(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vision: str
+    translation: str
+    voice: str
+
+
 class HealthCheckResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -157,6 +165,37 @@ class HealthCheckResponse(BaseModel):
     mode: Literal["api", "demo"] = "api"
     timestamp: str
     supabaseConfigured: bool = False
+    databaseConnected: bool = True
+    storageBucketAccessible: Optional[bool] = None
+    repository: Literal["supabase", "in_memory"] = "in_memory"
+    providers: Optional[ProviderDiagnostics] = None
+    corsOrigins: list[str] = Field(default_factory=list)
+
+
+class CaregiverPatientRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    age: int = Field(default=0, ge=0, le=130)
+    relationLabel: str = "Outpatient Record"
+    preferredLanguage: LanguageCode = "ta"
+    caregiverName: str = "Assigned Caregiver"
+    prescriptionIds: list[str] = Field(default_factory=list)
+    lastVisitDate: str = ""
+
+
+class CaregiverOverviewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    patients: list[CaregiverPatientRecord] = Field(default_factory=list)
+    prescriptions: list[PrescriptionRecord] = Field(default_factory=list)
+
+
+class UpdateLanguageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: LanguageCode
 
 
 class UploadPrescriptionResponse(BaseModel):

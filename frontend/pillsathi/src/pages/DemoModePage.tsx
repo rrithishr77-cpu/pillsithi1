@@ -25,9 +25,14 @@ import {
   getLocalizedMedicationContent,
 } from '@/src/data/translations';
 import { usePrescriptions } from '@/src/context/PrescriptionContext';
+import { DEMO_SYNTHETIC_PRESCRIPTION } from '@/src/data/mockPrescriptions';
 import { buildSpokenSentence, verifyPrescription } from '@/src/services/api';
 import { parseApiError } from '@/src/lib/validation';
-import { LanguageCode, isPrescriptionApproved } from '@/src/types/prescription';
+import {
+  LanguageCode,
+  PrescriptionRecord,
+  isPrescriptionApproved,
+} from '@/src/types/prescription';
 import { cn } from '@/src/lib/utils';
 
 type DemoStep = 1 | 2 | 3 | 4;
@@ -38,11 +43,17 @@ export function DemoModePage() {
     prescriptions,
     addOrUpdatePrescription,
     resetDemoPrescription,
+    isDemoMode,
   } = usePrescriptions();
 
+  const [localDemoRecord, setLocalDemoRecord] = useState<PrescriptionRecord>(() =>
+    structuredClone(DEMO_SYNTHETIC_PRESCRIPTION)
+  );
+
   const demoRecord =
-    prescriptions.find((p) => p.id === 'rx-demo-tamil') ||
-    resetDemoPrescription();
+    (isDemoMode
+      ? prescriptions.find((p) => p.id === 'rx-demo-tamil')
+      : undefined) || localDemoRecord;
 
   const isDemoVerified = isPrescriptionApproved(demoRecord);
 
@@ -68,9 +79,13 @@ export function DemoModePage() {
             'Demo verification completed: confirmed bid = morning + night with food, Amlodipine after breakfast.',
           confirmed: confirmChecked,
         },
-        demoRecord
+        demoRecord,
+        { forceDemo: true }
       );
-      addOrUpdatePrescription(verified);
+      setLocalDemoRecord(verified);
+      if (isDemoMode) {
+        addOrUpdatePrescription(verified);
+      }
       setStep(4);
     } catch (err) {
       setDemoError(parseApiError(err).message);
@@ -80,7 +95,11 @@ export function DemoModePage() {
   };
 
   const handleResetDemo = () => {
-    resetDemoPrescription();
+    const fresh = structuredClone(DEMO_SYNTHETIC_PRESCRIPTION);
+    setLocalDemoRecord(fresh);
+    if (isDemoMode) {
+      resetDemoPrescription();
+    }
     setConfirmChecked(false);
     setStep(1);
   };
@@ -461,13 +480,15 @@ export function DemoModePage() {
                     </button>
                   ))}
                 </div>
-                <Button
-                  variant="outline"
-                  onClick={() => navigate(`/plan/${demoRecord.id}`)}
-                >
-                  Open Fullscreen Patient View
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </Button>
+                {isDemoMode && (
+                  <Button
+                    variant="outline"
+                    onClick={() => navigate(`/plan/${demoRecord.id}`)}
+                  >
+                    Open Fullscreen Patient View
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                )}
               </div>
             </CardContent>
           </Card>

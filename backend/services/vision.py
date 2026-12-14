@@ -126,7 +126,14 @@ class GeminiVisionProvider:
 
         try:
             payload = response.json()
-            text = payload["candidates"][0]["content"]["parts"][0]["text"]
+            text = str(payload["candidates"][0]["content"]["parts"][0]["text"]).strip()
+            if text.startswith("```"):
+                lines = text.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                text = "\n".join(lines).strip()
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("Gemini output JSON must be an object.")

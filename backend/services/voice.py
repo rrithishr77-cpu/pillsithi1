@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import io
 import logging
+import re
+import wave
 from typing import Protocol
 
 import httpx
@@ -193,6 +196,125 @@ class SarvamVoiceProvider:
         )
 
 
+class GeminiVoiceProvider:
+    """Calls Google Gemini TTS API via HTTPX and wraps L16 PCM output into a playable WAV stream."""
+
+    provider_name = "gemini"
+
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self._settings = settings
+        self._client = client
+
+    @staticmethod
+    def _pcm_to_wav_bytes(pcm_bytes: bytes, mime_type: str) -> bytes:
+        rate_match = re.search(r"rate=(\d+)", mime_type)
+        sample_rate = int(rate_match.group(1)) if rate_match else 24000
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm_bytes)
+        return buffer.getvalue()
+
+    async def synthesize(
+        self,
+        *,
+        prescription_id: str,
+        medication_id: str | None,
+        language: LanguageCode,
+        transcript: str,
+    ) -> AudioGuidanceResponse:
+        if not self._settings.gemini_api_key:
+            raise ProviderUnavailableError(
+                "Voice provider (Gemini TTS) is unavailable: GEMINI_API_KEY is not configured.",
+                provider=self.provider_name,
+            )
+
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._settings.gemini_tts_model}:generateContent"
+        )
+        owns_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=self._settings.ai_timeout_seconds)
+        try:
+            response = await client.post(
+                endpoint,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self._settings.gemini_api_key,
+                },
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {
+                                    "text": (
+                                        "Read the following verified medication instructions "
+                                        f"clearly, calmly, and slowly for a patient: {transcript}"
+                                    )
+                                }
+                            ]
+                        }
+                    ],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {
+                                "prebuiltVoiceConfig": {
+                                    "voiceName": "Kore",
+                                }
+                            }
+                        },
+                    },
+                },
+            )
+        except httpx.HTTPError as exc:
+            logger.error("Gemini TTS transport error", extra={"error": str(exc)})
+            raise ProviderUnavailableError(
+                f"Voice provider (Gemini TTS) request failed: {exc}",
+                provider=self.provider_name,
+            ) from exc
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        if response.status_code >= 400:
+            raise ProviderUnavailableError(
+                f"Voice provider (Gemini TTS) returned HTTP {response.status_code}.",
+                provider=self.provider_name,
+            )
+
+        try:
+            payload = response.json()
+            inline = payload["candidates"][0]["content"]["parts"][0]["inlineData"]
+            raw_b64 = str(inline["data"]).strip()
+            mime_type = str(inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000")
+            if not raw_b64:
+                raise ValueError("Empty audio data")
+            audio_bytes = base64.b64decode(raw_b64)
+            if "l16" in mime_type.lower() or "pcm" in mime_type.lower():
+                wav_bytes = self._pcm_to_wav_bytes(audio_bytes, mime_type)
+                audio_url = f"data:audio/wav;base64,{base64.b64encode(wav_bytes).decode('ascii')}"
+            else:
+                base_mime = mime_type.split(";")[0].strip() or "audio/wav"
+                audio_url = f"data:{base_mime};base64,{raw_b64}"
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ProviderUnavailableError(
+                "Voice provider (Gemini TTS) returned an invalid audio payload.",
+                provider=self.provider_name,
+            ) from exc
+
+        return AudioGuidanceResponse(
+            prescriptionId=prescription_id,
+            medicationId=medication_id,
+            language=language,
+            transcript=transcript,
+            audioUrl=audio_url,
+            isPlaceholderAudio=False,
+        )
+
+
 class PlaceholderVoiceProvider:
     """Explicit placeholder audio response (audioUrl=None, isPlaceholderAudio=True) with transcript."""
 
@@ -225,28 +347,36 @@ class VoiceService:
         *,
         elevenlabs_provider: VoiceSynthesisProvider | None = None,
         sarvam_provider: VoiceSynthesisProvider | None = None,
+        gemini_provider: VoiceSynthesisProvider | None = None,
         placeholder_provider: VoiceSynthesisProvider | None = None,
     ) -> None:
         self._settings = settings
         self._elevenlabs = elevenlabs_provider or ElevenLabsVoiceProvider(settings)
         self._sarvam = sarvam_provider or SarvamVoiceProvider(settings)
+        self._gemini = gemini_provider or GeminiVoiceProvider(settings)
         self._placeholder = placeholder_provider or PlaceholderVoiceProvider()
 
-    def _select_provider(self) -> VoiceSynthesisProvider:
+    def _select_candidates(self) -> list[VoiceSynthesisProvider]:
         mode = self._settings.voice_provider
         if mode == "elevenlabs":
-            return self._elevenlabs
+            return [self._elevenlabs]
         if mode == "sarvam":
-            return self._sarvam
+            return [self._sarvam]
+        if mode == "gemini":
+            return [self._gemini]
         if mode == "placeholder":
-            return self._placeholder
+            return [self._placeholder]
 
-        # mode == "auto":
+        # mode == "auto": try configured live TTS providers in order, falling back gracefully
+        candidates: list[VoiceSynthesisProvider] = []
         if self._settings.elevenlabs_api_key and self._settings.elevenlabs_voice_id:
-            return self._elevenlabs
+            candidates.append(self._elevenlabs)
         if self._settings.sarvam_api_key:
-            return self._sarvam
-        return self._placeholder
+            candidates.append(self._sarvam)
+        if self._settings.gemini_api_key:
+            candidates.append(self._gemini)
+        candidates.append(self._placeholder)
+        return candidates
 
     @staticmethod
     def _build_transcript(
@@ -286,21 +416,37 @@ class VoiceService:
             )
 
         transcript = self._build_transcript(record, request)
-        provider = self._select_provider()
-        result = await provider.synthesize(
-            prescription_id=record.id,
-            medication_id=request.medicationId,
-            language=request.language,
-            transcript=transcript,
-        )
+        candidates = self._select_candidates()
+        result: AudioGuidanceResponse | None = None
+        used_provider_name = candidates[-1].provider_name
 
+        for idx, provider in enumerate(candidates):
+            try:
+                result = await provider.synthesize(
+                    prescription_id=record.id,
+                    medication_id=request.medicationId,
+                    language=request.language,
+                    transcript=transcript,
+                )
+                used_provider_name = provider.provider_name
+                break
+            except ProviderUnavailableError as exc:
+                is_last = idx == len(candidates) - 1
+                if is_last:
+                    raise
+                logger.warning(
+                    "Voice provider unavailable in auto mode; trying next fallback",
+                    extra={"failed_provider": provider.provider_name, "error": exc.message},
+                )
+
+        assert result is not None
         logger.info(
             "Generated audio guidance",
             extra={
                 "prescription_id": record.id,
                 "medication_id": request.medicationId,
                 "language": request.language,
-                "provider": provider.provider_name,
+                "provider": used_provider_name,
                 "is_placeholder": result.isPlaceholderAudio,
             },
         )
