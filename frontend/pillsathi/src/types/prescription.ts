@@ -172,6 +172,7 @@ export interface TranslatedPlanResponse {
 
 export interface GenerateAudioRequest {
   language: LanguageCode;
+  languageCode?: string;
   medicationId?: string;
   text?: string;
 }
@@ -180,9 +181,17 @@ export interface AudioGuidanceResponse {
   prescriptionId: string;
   medicationId?: string;
   language: LanguageCode;
+  languageCode?: string;
   transcript: string;
   audioUrl: string | null;
+  streamUrl?: string | null;
   isPlaceholderAudio: boolean;
+  provider?: string;
+  model?: string;
+  durationMs?: number;
+  requestId?: string;
+  cached?: boolean;
+  success?: boolean;
 }
 
 export interface CaregiverOverviewResponse {

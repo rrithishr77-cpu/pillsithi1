@@ -257,8 +257,27 @@ class GenerateAudioRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     language: LanguageCode
+    languageCode: Optional[str] = None
     medicationId: Optional[str] = None
     text: Optional[str] = None
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _normalize_language_code(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            bcp47_map = {
+                "en-in": "en",
+                "ta-in": "ta",
+                "hi-in": "hi",
+                "bn-in": "bn",
+                "te-in": "te",
+            }
+            lowered = cleaned.lower()
+            if lowered in bcp47_map:
+                return bcp47_map[lowered]
+            return lowered
+        return value
 
 
 class AudioGuidanceResponse(BaseModel):
@@ -267,9 +286,17 @@ class AudioGuidanceResponse(BaseModel):
     prescriptionId: str
     medicationId: Optional[str] = None
     language: LanguageCode
+    languageCode: Optional[str] = None
     transcript: str
     audioUrl: Optional[str] = None
+    streamUrl: Optional[str] = None
     isPlaceholderAudio: bool = True
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    durationMs: Optional[float] = None
+    requestId: Optional[str] = None
+    cached: bool = False
+    success: bool = True
 
 
 def is_prescription_approved(record: PrescriptionRecord | None) -> bool:

@@ -141,7 +141,13 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("VISION_PROVIDER", "auto").strip().lower()  # type: ignore[arg-type]
     )
     gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
-    gemini_model: str = Field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
+    gemini_model: str = Field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+    gemini_fallback_models: list[str] = Field(
+        default_factory=lambda: _parse_csv(
+            os.getenv("GEMINI_FALLBACK_MODELS"),
+            ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        )
+    )
     gemini_tts_model: str = Field(
         default_factory=lambda: os.getenv("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts").strip()
     )
@@ -153,12 +159,36 @@ class Settings(BaseModel):
     sarvam_base_url: str = Field(
         default_factory=lambda: os.getenv("SARVAM_BASE_URL", "https://api.sarvam.ai").strip().rstrip("/")
     )
+    sarvam_tts_model: str = Field(
+        default_factory=lambda: os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash").strip()
+    )
+    sarvam_tts_speaker: str = Field(
+        default_factory=lambda: os.getenv("SARVAM_TTS_SPEAKER", "gokul_ta_narration").strip()
+    )
+    sarvam_tts_codec: Literal["mp3", "wav"] = Field(
+        default_factory=lambda: os.getenv("SARVAM_TTS_CODEC", "mp3").strip().lower()  # type: ignore[arg-type]
+    )
+    sarvam_tts_sample_rate: int = Field(
+        default_factory=lambda: int(os.getenv("SARVAM_TTS_SAMPLE_RATE", "22050").strip())
+    )
+    sarvam_tts_pace: float = Field(
+        default_factory=lambda: float(os.getenv("SARVAM_TTS_PACE", "0.95").strip())
+    )
+    sarvam_tts_streaming: bool = Field(
+        default_factory=lambda: _parse_bool(os.getenv("SARVAM_TTS_STREAMING"), False)
+    )
 
     voice_provider: Literal["auto", "elevenlabs", "sarvam", "gemini", "placeholder"] = Field(
         default_factory=lambda: os.getenv("VOICE_PROVIDER", "auto").strip().lower()  # type: ignore[arg-type]
     )
+    elevenlabs_enabled: bool = Field(
+        default_factory=lambda: _parse_bool(os.getenv("ELEVENLABS_ENABLED"), True)
+    )
     elevenlabs_api_key: str = Field(default_factory=lambda: os.getenv("ELEVENLABS_API_KEY", "").strip())
     elevenlabs_voice_id: str = Field(default_factory=lambda: os.getenv("ELEVENLABS_VOICE_ID", "").strip())
+    elevenlabs_model_id: str = Field(
+        default_factory=lambda: os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
+    )
     elevenlabs_base_url: str = Field(
         default_factory=lambda: os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").strip().rstrip("/")
     )
@@ -168,6 +198,12 @@ class Settings(BaseModel):
     )
     ai_timeout_seconds: float = Field(
         default_factory=lambda: float(os.getenv("AI_TIMEOUT_SECONDS", "30.0").strip())
+    )
+    tts_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("TTS_TIMEOUT_SECONDS", "12.0").strip())
+    )
+    tts_max_retries: int = Field(
+        default_factory=lambda: int(os.getenv("TTS_MAX_RETRIES", "1").strip())
     )
 
     @field_validator(
@@ -192,8 +228,11 @@ class Settings(BaseModel):
         "gemini_tts_model",
         "sarvam_api_key",
         "sarvam_base_url",
+        "sarvam_tts_model",
+        "sarvam_tts_speaker",
         "elevenlabs_api_key",
         "elevenlabs_voice_id",
+        "elevenlabs_model_id",
         "elevenlabs_base_url",
         mode="before",
     )
@@ -235,6 +274,9 @@ class Settings(BaseModel):
             "supabaseStorageBucket": self.supabase_storage_bucket,
             "geminiApiKeyPresent": bool(self.gemini_api_key),
             "sarvamApiKeyPresent": bool(self.sarvam_api_key),
+            "sarvamTtsModel": self.sarvam_tts_model,
+            "sarvamTtsSpeaker": self.sarvam_tts_speaker,
+            "elevenlabsEnabled": self.elevenlabs_enabled,
             "elevenlabsApiKeyPresent": bool(self.elevenlabs_api_key),
             "elevenlabsVoiceIdPresent": bool(self.elevenlabs_voice_id),
         }

@@ -31,7 +31,10 @@ import {
   SAMPLE_RX_IMAGE_DISCHARGE,
   SAMPLE_RX_IMAGE_HANDWRITTEN,
 } from '@/src/data/mockPrescriptions';
-import { getLocalizedMedicationContent } from '@/src/data/translations';
+import {
+  getLanguageOption,
+  getLocalizedMedicationContent,
+} from '@/src/data/translations';
 
 /**
  * Single typed Axios API client configured via VITE_API_BASE_URL.
@@ -66,6 +69,38 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // In-memory demo store for explicit demo mode uploads before verification
 const demoUploadRegistry = new Map<string, UploadPrescriptionRequest>();
+
+// Client-side audio response cache + in-flight request deduplication
+const audioResponseCache = new Map<string, AudioGuidanceResponse>();
+const inFlightAudioRequests = new Map<string, Promise<AudioGuidanceResponse>>();
+
+function buildMedicationFingerprint(record?: PrescriptionRecord): string {
+  if (!record) return 'no-record';
+  return JSON.stringify({
+    verifiedAt: record.verifiedAt || '',
+    meds: record.medications.map((m) => ({
+      id: m.id,
+      name: m.medicineName,
+      strength: m.strength,
+      dosage: m.dosage,
+      frequency: m.frequency,
+      food: m.foodInstruction,
+      days: m.durationDays,
+      special: m.specialInstructions,
+      schedule: m.schedule,
+      taScript: m.localized?.ta?.spokenScript || '',
+    })),
+  });
+}
+
+export function clearAudioCacheForPrescription(prescriptionId: string): void {
+  const prefix = `${prescriptionId}::`;
+  for (const key of audioResponseCache.keys()) {
+    if (key.startsWith(prefix)) {
+      audioResponseCache.delete(key);
+    }
+  }
+}
 
 /**
  * 1. Health Check — GET /api/health
@@ -125,6 +160,7 @@ export async function updatePrescriptionLanguage(
   prescriptionId: string,
   language: LanguageCode
 ): Promise<PrescriptionRecord> {
+  clearAudioCacheForPrescription(prescriptionId);
   if (!isRuntimeDemoModeEnabled()) {
     try {
       const response = await apiClient.patch<unknown>(
@@ -407,6 +443,7 @@ export async function verifyPrescription(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/verify`,
         payload
       );
+      clearAudioCacheForPrescription(prescriptionId);
       return validatePrescriptionRecord(response.data);
     } catch (error) {
       throw parseApiError(error);
@@ -470,6 +507,7 @@ export async function translatePrescription(
         `/api/prescriptions/${encodeURIComponent(prescriptionId)}/translate`,
         { language }
       );
+      clearAudioCacheForPrescription(prescriptionId);
       return validateTranslatedPlanResponse(response.data);
     } catch (error) {
       throw parseApiError(error);
@@ -522,16 +560,54 @@ export async function generateAudio(
   demoRecord?: PrescriptionRecord,
   options?: ApiCallOptions
 ): Promise<AudioGuidanceResponse> {
+  const resolvedLanguageCode =
+    payload.languageCode || getLanguageOption(payload.language).bcp47;
+  const requestBody: GenerateAudioRequest = {
+    language: payload.language,
+    languageCode: resolvedLanguageCode,
+    ...(payload.medicationId ? { medicationId: payload.medicationId } : {}),
+    ...(payload.text?.trim() ? { text: payload.text.trim() } : {}),
+  };
+
   if (!isRuntimeDemoModeEnabled() && !options?.forceDemo) {
-    try {
-      const response = await apiClient.post<unknown>(
-        `/api/prescriptions/${encodeURIComponent(prescriptionId)}/audio`,
-        payload
-      );
-      return validateAudioGuidanceResponse(response.data);
-    } catch (error) {
-      throw parseApiError(error);
+    const cacheKey = `${prescriptionId}::${payload.medicationId || 'full'}::${payload.language}::${resolvedLanguageCode}::${buildMedicationFingerprint(demoRecord)}::${requestBody.text || ''}`;
+
+    const cached = audioResponseCache.get(cacheKey);
+    if (cached && cached.audioUrl && !cached.isPlaceholderAudio) {
+      return { ...cached, cached: true };
     }
+
+    const existingPromise = inFlightAudioRequests.get(cacheKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const requestPromise = (async () => {
+      try {
+        const response = await apiClient.post<unknown>(
+          `/api/prescriptions/${encodeURIComponent(prescriptionId)}/audio`,
+          requestBody
+        );
+        const validated = validateAudioGuidanceResponse(response.data);
+        if (validated.isPlaceholderAudio || (!validated.audioUrl && !validated.streamUrl)) {
+          throw new ApiServiceError(
+            'Audio generation did not return a real playable audio stream. Please try again.',
+            { statusCode: 503 }
+          );
+        }
+        if (validated.audioUrl) {
+          audioResponseCache.set(cacheKey, validated);
+        }
+        return validated;
+      } catch (error) {
+        throw parseApiError(error);
+      } finally {
+        inFlightAudioRequests.delete(cacheKey);
+      }
+    })();
+
+    inFlightAudioRequests.set(cacheKey, requestPromise);
+    return requestPromise;
   }
 
   await delay(150);
@@ -573,9 +649,81 @@ export async function generateAudio(
     prescriptionId,
     medicationId: payload.medicationId,
     language: payload.language,
+    languageCode: resolvedLanguageCode,
     transcript,
     audioUrl: null,
     isPlaceholderAudio: true,
+  };
+}
+
+/**
+ * 7b. Stream Audio — POST /api/prescriptions/{id}/audio/stream
+ */
+export async function streamAudioGuidance(
+  prescriptionId: string,
+  payload: GenerateAudioRequest
+): Promise<{ blobUrl: string; transcript: string; languageCode: string }> {
+  const resolvedLanguageCode =
+    payload.languageCode || getLanguageOption(payload.language).bcp47;
+  const baseUrl = DEMO_CONFIG.apiBaseUrl.replace(/\/$/, '');
+  const response = await fetch(
+    `${baseUrl}/api/prescriptions/${encodeURIComponent(prescriptionId)}/audio/stream`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        language: payload.language,
+        languageCode: resolvedLanguageCode,
+        ...(payload.medicationId ? { medicationId: payload.medicationId } : {}),
+        ...(payload.text?.trim() ? { text: payload.text.trim() } : {}),
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    let message = `Audio stream failed with HTTP ${response.status}`;
+    try {
+      const errBody = (await response.json()) as { detail?: string };
+      if (typeof errBody?.detail === 'string' && errBody.detail) {
+        message = errBody.detail;
+      }
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new ApiServiceError(message, { statusCode: response.status });
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().startsWith('audio/')) {
+    throw new ApiServiceError('Audio stream endpoint returned non-audio content.', {
+      statusCode: 502,
+    });
+  }
+
+  const blob = await response.blob();
+  if (!blob.size) {
+    throw new ApiServiceError('Audio stream returned empty audio bytes.', {
+      statusCode: 502,
+    });
+  }
+
+  const transcriptB64 = response.headers.get('x-audio-transcript-base64') || '';
+  let transcript = payload.text || '';
+  if (transcriptB64) {
+    try {
+      const binary = atob(transcriptB64);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      transcript = new TextDecoder('utf-8').decode(bytes);
+    } catch {
+      // keep fallback transcript
+    }
+  }
+
+  return {
+    blobUrl: URL.createObjectURL(blob),
+    transcript,
+    languageCode:
+      response.headers.get('x-audio-language-code') || resolvedLanguageCode,
   };
 }
 

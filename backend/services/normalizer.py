@@ -138,8 +138,8 @@ class PrescriptionNormalizer:
         for idx, item in enumerate(raw_meds, start=1):
             if not isinstance(item, dict):
                 continue
-            med_name = str(item.get("medicineName") or "").strip()
-            dosage = str(item.get("dosage") or "1 tablet").strip()
+            med_name = str(item.get("medicineName") or item.get("name") or "").strip()
+            dosage = str(item.get("dosage") or item.get("sig") or "1 tablet").strip()
             if not med_name:
                 continue
 

@@ -97,6 +97,8 @@ async def update_prescription_language(
     container: Annotated[AppContainer, Depends(get_container)],
 ) -> PrescriptionRecord:
     """Persist updated preferred language for a prescription and its patient."""
-    return await container.repository.update_preferred_language(
+    updated = await container.repository.update_preferred_language(
         prescription_id, payload.language
     )
+    container.voice_service.invalidate_prescription_cache(prescription_id)
+    return updated

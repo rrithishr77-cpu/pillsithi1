@@ -29,6 +29,7 @@ import {
 import {
   PATIENT_PLAN_TRANSLATIONS,
   SUPPORTED_LANGUAGES,
+  getLanguageOption,
   getLocalizedMedicationContent,
 } from '@/src/data/translations';
 import { usePrescriptions } from '@/src/context/PrescriptionContext';
@@ -325,6 +326,7 @@ export function PatientPlanPage() {
         `${idx + 1}. ${getLocalizedMedicationContent(med, activeLanguage).spokenScript}`
     )
     .join(' ');
+  const activeLanguageBcp47 = getLanguageOption(activeLanguage).bcp47;
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
@@ -417,13 +419,18 @@ export function PatientPlanPage() {
           <AudioPlayerButton
             textToSpeak={fullPlanAudioScript}
             language={activeLanguage}
+            cacheKey={`${record.id}:${activeLanguage}:full:${record.verifiedAt || ''}:${fullPlanAudioScript}`}
             playLabel={strings.playAllAudio}
             stopLabel={strings.stopAudio}
             playingLabel={strings.playingAudio}
             onRequestAudio={() =>
               generateAudio(
                 record.id,
-                { language: activeLanguage, text: fullPlanAudioScript },
+                {
+                  language: activeLanguage,
+                  languageCode: activeLanguageBcp47,
+                  ...(isDemoMode ? { text: fullPlanAudioScript } : {}),
+                },
                 record
               )
             }
@@ -462,6 +469,7 @@ export function PatientPlanPage() {
                     <AudioPlayerButton
                       textToSpeak={localized.spokenScript}
                       language={activeLanguage}
+                      cacheKey={`${record.id}:${activeLanguage}:${med.id}:${record.verifiedAt || ''}:${localized.spokenScript}`}
                       playLabel={strings.playAudio}
                       stopLabel={strings.stopAudio}
                       playingLabel={strings.playingAudio}
@@ -470,8 +478,9 @@ export function PatientPlanPage() {
                           record.id,
                           {
                             language: activeLanguage,
+                            languageCode: activeLanguageBcp47,
                             medicationId: med.id,
-                            text: localized.spokenScript,
+                            ...(isDemoMode ? { text: localized.spokenScript } : {}),
                           },
                           record
                         )

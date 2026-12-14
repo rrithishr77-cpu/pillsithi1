@@ -106,6 +106,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if exc.provider:
             content["provider"] = exc.provider
+        if exc.upstream_status_code is not None:
+            content["upstreamStatusCode"] = exc.upstream_status_code
+        if exc.request_id:
+            content["requestId"] = exc.request_id
+        if exc.retryable is not None:
+            content["retryable"] = exc.retryable
         return JSONResponse(status_code=exc.status_code, content=content)
 
     @application.exception_handler(Exception)
@@ -166,10 +172,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         elif settings_obj.voice_provider == "sarvam":
             voice_name = "sarvam" if settings_obj.sarvam_api_key else "sarvam (unconfigured)"
-        elif settings_obj.elevenlabs_api_key and settings_obj.elevenlabs_voice_id:
-            voice_name = "elevenlabs+gemini" if settings_obj.gemini_api_key else "elevenlabs"
         elif settings_obj.sarvam_api_key:
-            voice_name = "sarvam+gemini" if settings_obj.gemini_api_key else "sarvam"
+            parts = ["sarvam"]
+            if (
+                settings_obj.elevenlabs_enabled
+                and settings_obj.elevenlabs_api_key
+                and settings_obj.elevenlabs_voice_id
+            ):
+                parts.append("elevenlabs")
+            if settings_obj.gemini_api_key:
+                parts.append("gemini")
+            voice_name = "+".join(parts)
+        elif (
+            settings_obj.elevenlabs_enabled
+            and settings_obj.elevenlabs_api_key
+            and settings_obj.elevenlabs_voice_id
+        ):
+            voice_name = "elevenlabs+gemini" if settings_obj.gemini_api_key else "elevenlabs"
         elif settings_obj.gemini_api_key:
             voice_name = "gemini"
         else:

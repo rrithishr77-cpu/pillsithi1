@@ -41,6 +41,7 @@ async def verify_prescription(
         request=payload,
     )
     saved = await container.repository.save_verification(verified_record)
+    container.voice_service.invalidate_prescription_cache(prescription_id)
 
     logger.info(
         "Prescription verified by clinician",

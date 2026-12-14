@@ -18,6 +18,9 @@ class PillSathiError(Exception):
         status_code: int | None = None,
         error_code: str | None = None,
         provider: str | None = None,
+        upstream_status_code: int | None = None,
+        request_id: str | None = None,
+        retryable: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -26,6 +29,9 @@ class PillSathiError(Exception):
         if error_code is not None:
             self.error_code = error_code
         self.provider = provider
+        self.upstream_status_code = upstream_status_code
+        self.request_id = request_id
+        self.retryable = retryable
 
 
 class PrescriptionNotFoundError(PillSathiError):
@@ -59,6 +65,13 @@ class ProviderUnavailableError(PillSathiError):
 
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     error_code = "provider_unavailable"
+
+
+class NarrationValidationError(PillSathiError):
+    """Raised when generated or supplied TTS narration is empty, malformed, or unsafe to speak."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    error_code = "narration_validation_error"
 
 
 class StorageAuthorizationError(PillSathiError):

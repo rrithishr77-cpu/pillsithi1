@@ -35,6 +35,7 @@ async def translate_prescription(
     await container.repository.update_localized_medications(
         prescription_id, translated_meds
     )
+    container.voice_service.invalidate_prescription_cache(prescription_id)
 
     return TranslatedPlanResponse(
         prescriptionId=record.id,

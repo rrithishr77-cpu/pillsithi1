@@ -13,6 +13,7 @@ interface AudioPlayerButtonProps {
   stopLabel: string;
   playingLabel: string;
   audioUrl?: string | null;
+  cacheKey?: string;
   onRequestAudio?: () => Promise<AudioGuidanceResponse>;
   size?: 'default' | 'lg' | 'xl';
   variant?: 'teal' | 'default' | 'outline';
@@ -62,6 +63,7 @@ export function AudioPlayerButton({
   stopLabel,
   playingLabel,
   audioUrl,
+  cacheKey,
   onRequestAudio,
   size = 'lg',
   variant = 'teal',
@@ -75,11 +77,21 @@ export function AudioPlayerButton({
   const [audioError, setAudioError] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const cachedPlaybackRef = useRef<{
+    key: string;
+    audioUrl: string;
+    transcript: string;
+  } | null>(null);
+
+  const effectiveCacheKey = cacheKey || `${language}::${textToSpeak}`;
 
   const stopPlayback = () => {
     if (audioElRef.current) {
       audioElRef.current.pause();
       audioElRef.current.currentTime = 0;
+      audioElRef.current.src = '';
       audioElRef.current = null;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -95,20 +107,26 @@ export function AudioPlayerButton({
 
   useEffect(() => {
     return () => {
+      requestSeqRef.current += 1;
+      inFlightRef.current = false;
       if (timerRef.current !== null) {
         window.clearInterval(timerRef.current);
       }
       if (audioElRef.current) {
         audioElRef.current.pause();
+        audioElRef.current.src = '';
       }
     };
   }, []);
 
   useEffect(() => {
+    requestSeqRef.current += 1;
+    inFlightRef.current = false;
+    setIsLoadingAudio(false);
     stopPlayback();
     setActiveTranscript(textToSpeak);
     setAudioError(null);
-  }, [language, textToSpeak, audioUrl]);
+  }, [language, textToSpeak, audioUrl, effectiveCacheKey]);
 
   const startUrlPlayback = (url: string) => {
     const audio = new Audio(url);
@@ -183,6 +201,10 @@ export function AudioPlayerButton({
   };
 
   const handleTogglePlay = async () => {
+    if (inFlightRef.current || isLoadingAudio) {
+      return;
+    }
+
     setAudioError(null);
 
     if (isPlaying) {
@@ -195,22 +217,50 @@ export function AudioPlayerButton({
       return;
     }
 
+    if (
+      cachedPlaybackRef.current &&
+      cachedPlaybackRef.current.key === effectiveCacheKey &&
+      cachedPlaybackRef.current.audioUrl
+    ) {
+      setActiveTranscript(cachedPlaybackRef.current.transcript);
+      startUrlPlayback(cachedPlaybackRef.current.audioUrl);
+      return;
+    }
+
     if (onRequestAudio) {
+      const requestSeq = ++requestSeqRef.current;
+      inFlightRef.current = true;
       setIsLoadingAudio(true);
       try {
         const res = await onRequestAudio();
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
         const resolvedTranscript = res.transcript || textToSpeak;
         setActiveTranscript(resolvedTranscript);
         if (res.audioUrl) {
+          cachedPlaybackRef.current = {
+            key: effectiveCacheKey,
+            audioUrl: res.audioUrl,
+            transcript: resolvedTranscript,
+          };
           startUrlPlayback(res.audioUrl);
-        } else {
+        } else if (res.isPlaceholderAudio) {
           startPlaceholderSpeechPlayback(resolvedTranscript);
+        } else {
+          setAudioError('Generated audio could not be loaded. Please try again.');
         }
       } catch (err) {
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
         const apiErr = parseApiError(err);
         setAudioError(apiErr.message);
       } finally {
-        setIsLoadingAudio(false);
+        if (requestSeq === requestSeqRef.current) {
+          inFlightRef.current = false;
+          setIsLoadingAudio(false);
+        }
       }
       return;
     }
@@ -257,8 +307,9 @@ export function AudioPlayerButton({
           <span>{audioError}</span>
           <button
             type="button"
+            disabled={isLoadingAudio}
             onClick={handleTogglePlay}
-            className="underline font-semibold hover:text-[#991B1B] cursor-pointer"
+            className="underline font-semibold hover:text-[#991B1B] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Retry
           </button>

@@ -225,7 +225,12 @@ def build_deterministic_localized_content(
 
     strength_prefix = f"{med_label} {med.strength}".strip()
     extra = f" {med.specialInstructions}" if (med.specialInstructions and language == "en") else ""
-    spoken_script = f"{strength_prefix}. {instruction_line}{extra}".strip()
+    if language == "ta":
+        from backend.services.narration import prepare_tamil_medication_narration
+
+        spoken_script = prepare_tamil_medication_narration(med)
+    else:
+        spoken_script = f"{strength_prefix}. {instruction_line}{extra}".strip()
 
     return LocalizedMedContent(
         instructionLine=instruction_line,

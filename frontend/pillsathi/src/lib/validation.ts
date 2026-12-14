@@ -538,16 +538,34 @@ export function validateAudioGuidanceResponse(data: unknown): AudioGuidanceRespo
   if (audioUrlRaw !== null && audioUrlRaw !== undefined) {
     audioUrl = assertString(audioUrlRaw, 'audio.audioUrl');
   }
+  const streamUrl = optionalString(data.streamUrl, 'audio.streamUrl') ?? null;
   return {
     prescriptionId: assertString(data.prescriptionId, 'audio.prescriptionId'),
     medicationId: optionalString(data.medicationId, 'audio.medicationId'),
     language: assertLanguage(data.language, 'audio.language'),
+    languageCode: optionalString(data.languageCode, 'audio.languageCode'),
     transcript: assertString(data.transcript, 'audio.transcript'),
     audioUrl,
+    streamUrl,
     isPlaceholderAudio: assertBoolean(
       data.isPlaceholderAudio,
       'audio.isPlaceholderAudio'
     ),
+    provider: optionalString(data.provider, 'audio.provider'),
+    model: optionalString(data.model, 'audio.model'),
+    durationMs:
+      data.durationMs !== undefined && data.durationMs !== null
+        ? assertNumber(data.durationMs, 'audio.durationMs')
+        : undefined,
+    requestId: optionalString(data.requestId, 'audio.requestId'),
+    cached:
+      data.cached !== undefined && data.cached !== null
+        ? assertBoolean(data.cached, 'audio.cached')
+        : undefined,
+    success:
+      data.success !== undefined && data.success !== null
+        ? assertBoolean(data.success, 'audio.success')
+        : undefined,
   };
 }
 
