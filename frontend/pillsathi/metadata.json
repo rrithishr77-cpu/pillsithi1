@@ -1,0 +1,8 @@
+{
+  "name": "PillSathi",
+  "description": "PillSathi converts medical prescriptions into verified visual and spoken medication instructions for patients with low literacy in their preferred language.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
