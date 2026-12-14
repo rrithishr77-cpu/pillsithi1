@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 from pathlib import Path
+import wave
 
 import httpx
 import pytest
@@ -417,3 +419,140 @@ def test_streaming_endpoint_and_cache_invalidation(tmp_path: Path) -> None:
         diag_resp = client.get("/api/prescriptions/audio/diagnostics")
         assert diag_resp.status_code == 200
         assert diag_resp.json()["count"] >= 1
+
+
+def _make_fake_wav_bytes(num_frames: int = 2205) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(22050)
+        wav_file.writeframes(b"\x01\x00" * num_frames)
+    return buf.getvalue()
+
+
+def test_sarvam_wav_decoding_validation_and_binary_headers(tmp_path: Path) -> None:
+    wav_bytes = _make_fake_wav_bytes()
+    wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"request_id": "req-wav-1", "audios": [f"  {wav_b64}\n"]},
+        )
+
+    settings = Settings(
+        local_upload_dir=tmp_path / "uploads",
+        sarvam_api_key="sarvam-key",
+        sarvam_tts_codec="wav",
+        elevenlabs_enabled=False,
+        supabase_url="",
+        supabase_service_role_key="",
+    )
+    app = create_app(settings)
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app.state.container.voice_service = VoiceService(
+        settings,
+        sarvam_provider=SarvamVoiceProvider(settings, client=mock_client),
+    )
+
+    with TestClient(app) as client:
+        # 1. JSON contract returns valid data:audio/wav;base64 URI without double WAV headers
+        json_resp = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio",
+            json={"language": "ta"},
+        )
+        assert json_resp.status_code == 200
+        body = json_resp.json()
+        assert body["audioUrl"].startswith("data:audio/wav;base64,")
+        decoded = base64.b64decode(body["audioUrl"].split(",", 1)[1])
+        assert decoded == wav_bytes
+        assert decoded.count(b"RIFF") == 1
+
+        # 2. Binary audio response returns Content-Type: audio/wav and inline Content-Disposition
+        bin_resp = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio?format=wav",
+            json={"language": "ta"},
+            headers={"Accept": "audio/wav"},
+        )
+        assert bin_resp.status_code == 200
+        assert bin_resp.headers["content-type"].startswith("audio/wav")
+        assert bin_resp.headers["content-disposition"] == 'inline; filename="pillsathi-audio.wav"'
+        assert bin_resp.content == wav_bytes
+
+        # 3. Individual medicine Tamil & English + full-plan English produce distinct non-empty audio
+        med_ta = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio",
+            json={"language": "ta", "medicationId": "med-metformin-1"},
+        )
+        med2_ta = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio",
+            json={"language": "ta", "medicationId": "med-pantoprazole-3"},
+        )
+        full_en = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio",
+            json={"language": "en"},
+        )
+        med_en = client.post(
+            "/api/prescriptions/rx-lakshmi-01/audio",
+            json={"language": "en", "medicationId": "med-amlodipine-2"},
+        )
+        for resp in (med_ta, med2_ta, full_en, med_en):
+            assert resp.status_code == 200
+            assert resp.json()["audioUrl"].startswith("data:audio/wav;base64,")
+        assert med_ta.json()["transcript"] != med2_ta.json()["transcript"]
+        assert "Pantoprazole" in full_en.json()["transcript"]
+        assert "Amlodipine" in med_en.json()["transcript"]
+        assert "Metformin" not in med_en.json()["transcript"]
+
+
+def test_sarvam_rejects_corrupt_wav_and_allows_retry_after_failure(tmp_path: Path) -> None:
+    attempt = 0
+    valid_wav = _make_fake_wav_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            # Corrupt WAV header (RIFF/WAVE prefix with garbage body)
+            corrupt = b"RIFF\x10\x00\x00\x00WAVE" + (b"\x00" * 64)
+            return httpx.Response(
+                200,
+                json={"request_id": "req-bad-wav", "audios": [base64.b64encode(corrupt).decode("ascii")]},
+            )
+        if attempt == 2:
+            # Empty audios array
+            return httpx.Response(200, json={"request_id": "req-empty", "audios": []})
+        return httpx.Response(
+            200,
+            json={"request_id": "req-good-wav", "audios": [base64.b64encode(valid_wav).decode("ascii")]},
+        )
+
+    settings = Settings(
+        local_upload_dir=tmp_path / "uploads",
+        sarvam_api_key="sarvam-key",
+        sarvam_tts_codec="wav",
+        elevenlabs_enabled=False,
+        supabase_url="",
+        supabase_service_role_key="",
+    )
+    app = create_app(settings)
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app.state.container.voice_service = VoiceService(
+        settings,
+        sarvam_provider=SarvamVoiceProvider(settings, client=mock_client),
+    )
+
+    with TestClient(app) as client:
+        r1 = client.post("/api/prescriptions/rx-lakshmi-01/audio", json={"language": "ta"})
+        assert r1.status_code == 503
+        r2 = client.post("/api/prescriptions/rx-lakshmi-01/audio", json={"language": "ta"})
+        assert r2.status_code == 503
+        # Retry succeeds and is not poisoned by prior failure
+        r3 = client.post("/api/prescriptions/rx-lakshmi-01/audio", json={"language": "ta"})
+        assert r3.status_code == 200
+        assert r3.json()["audioUrl"].startswith("data:audio/wav;base64,")

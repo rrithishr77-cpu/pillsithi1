@@ -88,9 +88,56 @@ function buildMedicationFingerprint(record?: PrescriptionRecord): string {
       days: m.durationDays,
       special: m.specialInstructions,
       schedule: m.schedule,
-      taScript: m.localized?.ta?.spokenScript || '',
+      localizedScripts: Object.fromEntries(
+        Object.entries(m.localized || {}).map(([lang, content]) => [
+          lang,
+          content?.spokenScript || '',
+        ])
+      ),
     })),
   });
+}
+
+function decodeBase64Utf8Header(
+  encoded: string | null | undefined,
+  fallback: string
+): string {
+  if (!encoded) return fallback;
+  try {
+    const binary = atob(encoded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function blobToDataUrl(blob: Blob, fallbackMime = 'audio/wav'): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 8192;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  const mime = (blob.type || fallbackMime).split(';')[0].trim() || fallbackMime;
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function normalizeAudioUrlString(rawAudio: string): string {
+  const trimmed = rawAudio.trim();
+  if (!trimmed) return trimmed;
+  if (
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  return `data:audio/wav;base64,${trimmed.replace(/\s+/g, '')}`;
 }
 
 export function clearAudioCacheForPrescription(prescriptionId: string): void {
@@ -584,11 +631,119 @@ export async function generateAudio(
 
     const requestPromise = (async () => {
       try {
-        const response = await apiClient.post<unknown>(
+        const response = await apiClient.post<Blob>(
           `/api/prescriptions/${encodeURIComponent(prescriptionId)}/audio`,
-          requestBody
+          requestBody,
+          { responseType: 'blob' }
         );
-        const validated = validateAudioGuidanceResponse(response.data);
+        const responseBlob = response.data;
+        const headerContentType = String(
+          response.headers['content-type'] || responseBlob?.type || ''
+        ).toLowerCase();
+
+        let validated: AudioGuidanceResponse;
+
+        if (headerContentType.startsWith('audio/')) {
+          if (!responseBlob || responseBlob.size === 0) {
+            throw new ApiServiceError(
+              'Audio generation returned an empty audio stream.',
+              { statusCode: 502 }
+            );
+          }
+          const mimeType = headerContentType.split(';')[0].trim();
+          const requestIdHeader =
+            typeof response.headers['x-audio-request-id'] === 'string'
+              ? response.headers['x-audio-request-id']
+              : undefined;
+          const transcript = decodeBase64Utf8Header(
+            typeof response.headers['x-audio-transcript-base64'] === 'string'
+              ? response.headers['x-audio-transcript-base64']
+              : undefined,
+            requestBody.text || ''
+          );
+          console.info('[PillSathi Audio] Received binary audio response', {
+            contentType: mimeType,
+            size: responseBlob.size,
+            language: payload.language,
+            requestId: requestIdHeader,
+          });
+          const dataUrl = await blobToDataUrl(responseBlob, mimeType);
+          validated = {
+            prescriptionId,
+            medicationId: payload.medicationId,
+            language: payload.language,
+            languageCode:
+              (typeof response.headers['x-audio-language-code'] === 'string' &&
+                response.headers['x-audio-language-code']) ||
+              resolvedLanguageCode,
+            transcript,
+            audioUrl: dataUrl,
+            isPlaceholderAudio: false,
+            requestId: requestIdHeader,
+            success: true,
+          };
+        } else {
+          const rawText = await responseBlob.text();
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawText);
+          } catch {
+            throw new ApiServiceError(
+              'Audio endpoint returned an unreadable non-JSON response.',
+              { statusCode: 502 }
+            );
+          }
+
+          if (
+            parsedJson &&
+            typeof parsedJson === 'object' &&
+            !Array.isArray(parsedJson) &&
+            !('audioUrl' in parsedJson) &&
+            'audios' in parsedJson &&
+            Array.isArray((parsedJson as { audios?: unknown }).audios)
+          ) {
+            const rawRecord = parsedJson as {
+              audios: unknown[];
+              request_id?: string;
+            };
+            const firstAudio =
+              typeof rawRecord.audios[0] === 'string' ? rawRecord.audios[0] : '';
+            if (!firstAudio.trim()) {
+              throw new ApiServiceError(
+                'Audio endpoint returned an empty audio payload.',
+                { statusCode: 502 }
+              );
+            }
+            validated = {
+              prescriptionId,
+              medicationId: payload.medicationId,
+              language: payload.language,
+              languageCode: resolvedLanguageCode,
+              transcript: requestBody.text || '',
+              audioUrl: normalizeAudioUrlString(firstAudio),
+              isPlaceholderAudio: false,
+              requestId: rawRecord.request_id,
+              success: true,
+            };
+          } else {
+            validated = validateAudioGuidanceResponse(parsedJson);
+            if (validated.audioUrl) {
+              validated = {
+                ...validated,
+                audioUrl: normalizeAudioUrlString(validated.audioUrl),
+              };
+            }
+          }
+
+          console.info('[PillSathi Audio] Received JSON audio response', {
+            provider: validated.provider,
+            requestId: validated.requestId,
+            language: validated.language,
+            cached: validated.cached,
+            hasAudioUrl: Boolean(validated.audioUrl),
+          });
+        }
+
         if (validated.isPlaceholderAudio || (!validated.audioUrl && !validated.streamUrl)) {
           throw new ApiServiceError(
             'Audio generation did not return a real playable audio stream. Please try again.',
@@ -600,6 +755,18 @@ export async function generateAudio(
         }
         return validated;
       } catch (error) {
+        if (
+          axios.isAxiosError(error) &&
+          error.response &&
+          error.response.data instanceof Blob
+        ) {
+          try {
+            const errText = await error.response.data.text();
+            error.response.data = JSON.parse(errText) as unknown;
+          } catch {
+            // Leave raw data as-is if not JSON
+          }
+        }
         throw parseApiError(error);
       } finally {
         inFlightAudioRequests.delete(cacheKey);
@@ -707,17 +874,17 @@ export async function streamAudioGuidance(
     });
   }
 
-  const transcriptB64 = response.headers.get('x-audio-transcript-base64') || '';
-  let transcript = payload.text || '';
-  if (transcriptB64) {
-    try {
-      const binary = atob(transcriptB64);
-      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-      transcript = new TextDecoder('utf-8').decode(bytes);
-    } catch {
-      // keep fallback transcript
-    }
-  }
+  console.info('[PillSathi Audio] Streamed audio Blob received', {
+    mimeType: blob.type || contentType,
+    size: blob.size,
+    language: payload.language,
+    requestId: response.headers.get('x-audio-request-id') || undefined,
+  });
+
+  const transcript = decodeBase64Utf8Header(
+    response.headers.get('x-audio-transcript-base64'),
+    payload.text || ''
+  );
 
   return {
     blobUrl: URL.createObjectURL(blob),

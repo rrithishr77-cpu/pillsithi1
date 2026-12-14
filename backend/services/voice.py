@@ -62,12 +62,18 @@ _DEFAULT_V4_FLASH_SPEAKERS: dict[LanguageCode, str] = {
 _NON_RETRYABLE_AUTH_STATUSES = {401, 403}
 
 
-def _detect_and_validate_audio_bytes(audio_bytes: bytes, *, provider: str) -> str:
+def _detect_and_validate_audio_bytes(
+    audio_bytes: bytes,
+    *,
+    provider: str,
+    request_id: str | None = None,
+) -> str:
     """Validate that raw bytes represent a real audio stream and return its MIME type."""
     if not audio_bytes or len(audio_bytes) < 45:
         raise ProviderUnavailableError(
             f"Voice provider ({provider}) returned an empty or truncated audio payload.",
             provider=provider,
+            request_id=request_id,
             retryable=True,
         )
 
@@ -76,16 +82,85 @@ def _detect_and_validate_audio_bytes(audio_bytes: bytes, *, provider: str) -> st
         raise ProviderUnavailableError(
             f"Voice provider ({provider}) returned text/markup instead of audio bytes.",
             provider=provider,
+            request_id=request_id,
             retryable=False,
         )
 
     if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
         if len(audio_bytes) <= 44:
+            logger.warning(
+                "WAV payload truncated",
+                extra={
+                    "provider": provider,
+                    "request_id": request_id,
+                    "decoded_audio_byte_length": len(audio_bytes),
+                    "wav_header_valid": False,
+                },
+            )
             raise ProviderUnavailableError(
                 f"Voice provider ({provider}) returned a WAV header with no audio frames.",
                 provider=provider,
+                request_id=request_id,
                 retryable=True,
             )
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wav_file:
+                nchannels = wav_file.getnchannels()
+                sampwidth = wav_file.getsampwidth()
+                framerate = wav_file.getframerate()
+                nframes = wav_file.getnframes()
+        except (wave.Error, EOFError) as exc:
+            logger.warning(
+                "Invalid WAV header or format",
+                extra={
+                    "provider": provider,
+                    "request_id": request_id,
+                    "decoded_audio_byte_length": len(audio_bytes),
+                    "wav_header_valid": False,
+                    "error": str(exc),
+                },
+            )
+            raise ProviderUnavailableError(
+                f"Voice provider ({provider}) returned an invalid WAV header or format.",
+                provider=provider,
+                request_id=request_id,
+                retryable=True,
+            ) from exc
+
+        if nchannels < 1 or sampwidth < 1 or framerate <= 0 or nframes <= 0:
+            logger.warning(
+                "Empty or invalid WAV stream parameters",
+                extra={
+                    "provider": provider,
+                    "request_id": request_id,
+                    "decoded_audio_byte_length": len(audio_bytes),
+                    "wav_header_valid": False,
+                    "wav_channels": nchannels,
+                    "wav_sample_width": sampwidth,
+                    "wav_sample_rate": framerate,
+                    "wav_frames": nframes,
+                },
+            )
+            raise ProviderUnavailableError(
+                f"Voice provider ({provider}) returned a WAV header with no audio frames.",
+                provider=provider,
+                request_id=request_id,
+                retryable=True,
+            )
+
+        logger.info(
+            "WAV audio header validated",
+            extra={
+                "provider": provider,
+                "request_id": request_id,
+                "decoded_audio_byte_length": len(audio_bytes),
+                "wav_header_valid": True,
+                "wav_channels": nchannels,
+                "wav_sample_width": sampwidth,
+                "wav_sample_rate": framerate,
+                "wav_frames": nframes,
+            },
+        )
         return "audio/wav"
 
     if audio_bytes[:3] == b"ID3" or (
@@ -102,6 +177,7 @@ def _detect_and_validate_audio_bytes(audio_bytes: bytes, *, provider: str) -> st
     raise ProviderUnavailableError(
         f"Voice provider ({provider}) returned an unrecognized audio format.",
         provider=provider,
+        request_id=request_id,
         retryable=False,
     )
 
@@ -353,8 +429,24 @@ class ElevenLabsVoiceProvider:
                 retryable=response.status_code not in _NON_RETRYABLE_AUTH_STATUSES,
             )
 
-        mime_type = _detect_and_validate_audio_bytes(response.content, provider=self.provider_name)
         req_id = response.headers.get("request-id") or response.headers.get("x-request-id")
+        content_type = (response.headers.get("content-type") or "").lower()
+        response_byte_length = len(response.content)
+        logger.info(
+            "ElevenLabs TTS response received",
+            extra={
+                "provider": self.provider_name,
+                "request_id": req_id,
+                "response_content_type": content_type,
+                "response_byte_length": response_byte_length,
+                "decoded_audio_byte_length": response_byte_length,
+            },
+        )
+        mime_type = _detect_and_validate_audio_bytes(
+            response.content,
+            provider=self.provider_name,
+            request_id=req_id,
+        )
         audio_b64 = base64.b64encode(response.content).decode("ascii")
         return AudioGuidanceResponse(
             prescriptionId=prescription_id,
@@ -510,19 +602,41 @@ class SarvamVoiceProvider:
             )
 
         content_type = (response.headers.get("content-type") or "").lower()
+        response_byte_length = len(response.content)
         req_id = response.headers.get("x-request-id") or response.headers.get("request-id")
         if content_type.startswith("audio/"):
             audio_bytes = response.content
         else:
             try:
                 body = response.json()
+                if not isinstance(body, dict):
+                    raise ValueError("Sarvam response body is not a JSON object")
                 req_id = req_id or (str(body["request_id"]) if body.get("request_id") else None)
-                audios = body["audios"]
-                audio_b64 = str(audios[0]).strip()
+                audios = body.get("audios")
+                if not isinstance(audios, list) or not audios:
+                    raise ValueError("Sarvam response missing non-empty 'audios' list")
+                raw_audio_entry = audios[0]
+                if not isinstance(raw_audio_entry, str):
+                    raise ValueError("Sarvam 'audios[0]' is not a string")
+                audio_b64 = re.sub(r"\s+", "", raw_audio_entry)
                 if not audio_b64:
                     raise ValueError("Empty audio payload")
+                if audio_b64.startswith("data:") and "," in audio_b64:
+                    audio_b64 = audio_b64.split(",", 1)[1]
                 audio_bytes = base64.b64decode(audio_b64, validate=True)
+                if not audio_bytes:
+                    raise ValueError("Decoded audio bytes are empty")
             except (KeyError, IndexError, TypeError, ValueError, binascii.Error) as exc:
+                logger.warning(
+                    "Sarvam TTS returned invalid audio payload",
+                    extra={
+                        "provider": self.provider_name,
+                        "request_id": req_id,
+                        "response_content_type": content_type,
+                        "response_byte_length": response_byte_length,
+                        "error": str(exc),
+                    },
+                )
                 raise ProviderUnavailableError(
                     "Voice provider (Sarvam TTS) returned an invalid audio payload.",
                     provider=self.provider_name,
@@ -530,7 +644,21 @@ class SarvamVoiceProvider:
                     retryable=True,
                 ) from exc
 
-        mime_type = _detect_and_validate_audio_bytes(audio_bytes, provider=self.provider_name)
+        logger.info(
+            "Sarvam TTS audio decoded",
+            extra={
+                "provider": self.provider_name,
+                "request_id": req_id,
+                "response_content_type": content_type,
+                "response_byte_length": response_byte_length,
+                "decoded_audio_byte_length": len(audio_bytes),
+            },
+        )
+        mime_type = _detect_and_validate_audio_bytes(
+            audio_bytes,
+            provider=self.provider_name,
+            request_id=req_id,
+        )
         encoded_b64 = base64.b64encode(audio_bytes).decode("ascii")
         return AudioGuidanceResponse(
             prescriptionId=prescription_id,
@@ -608,6 +736,14 @@ class SarvamVoiceProvider:
 
         req_id = response.headers.get("x-request-id") or response.headers.get("request-id")
         media_type = (response.headers.get("content-type") or "audio/mpeg").split(";")[0].strip()
+        logger.info(
+            "Sarvam TTS stream opened",
+            extra={
+                "provider": self.provider_name,
+                "request_id": req_id,
+                "response_content_type": media_type,
+            },
+        )
 
         async def _chunk_iter() -> AsyncIterator[bytes]:
             try:
@@ -724,7 +860,7 @@ class GeminiVoiceProvider:
         try:
             payload = response.json()
             inline = payload["candidates"][0]["content"]["parts"][0]["inlineData"]
-            raw_b64 = str(inline["data"]).strip()
+            raw_b64 = re.sub(r"\s+", "", str(inline["data"]))
             mime_type = str(inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000")
             if not raw_b64:
                 raise ValueError("Empty audio data")
@@ -733,6 +869,15 @@ class GeminiVoiceProvider:
                 final_bytes = self._pcm_to_wav_bytes(audio_bytes, mime_type)
             else:
                 final_bytes = audio_bytes
+            logger.info(
+                "Gemini TTS audio decoded",
+                extra={
+                    "provider": self.provider_name,
+                    "response_content_type": response.headers.get("content-type") or "",
+                    "response_byte_length": len(response.content),
+                    "decoded_audio_byte_length": len(final_bytes),
+                },
+            )
             validated_mime = _detect_and_validate_audio_bytes(final_bytes, provider=self.provider_name)
             audio_url = f"data:{validated_mime};base64,{base64.b64encode(final_bytes).decode('ascii')}"
         except (KeyError, IndexError, TypeError, ValueError, binascii.Error) as exc:
