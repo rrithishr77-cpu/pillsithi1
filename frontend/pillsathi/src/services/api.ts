@@ -71,6 +71,7 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const demoUploadRegistry = new Map<string, UploadPrescriptionRequest>();
 
 // Client-side audio response cache + in-flight request deduplication
+let inFlightOverviewRequest: Promise<CaregiverOverviewResponse> | null = null;
 const audioResponseCache = new Map<string, AudioGuidanceResponse>();
 const inFlightAudioRequests = new Map<string, Promise<AudioGuidanceResponse>>();
 
@@ -182,12 +183,19 @@ export async function checkHealth(): Promise<HealthCheckResponse> {
  */
 export async function fetchCaregiverOverview(): Promise<CaregiverOverviewResponse> {
   if (!isRuntimeDemoModeEnabled()) {
-    try {
-      const response = await apiClient.get<unknown>('/api/caregiver/overview');
-      return validateCaregiverOverviewResponse(response.data);
-    } catch (error) {
-      throw parseApiError(error);
+    if (inFlightOverviewRequest) {
+      return inFlightOverviewRequest;
     }
+    inFlightOverviewRequest = apiClient
+      .get<unknown>('/api/caregiver/overview')
+      .then((response) => validateCaregiverOverviewResponse(response.data))
+      .catch((error) => {
+        throw parseApiError(error);
+      })
+      .finally(() => {
+        inFlightOverviewRequest = null;
+      });
+    return inFlightOverviewRequest;
   }
 
   await delay(120);

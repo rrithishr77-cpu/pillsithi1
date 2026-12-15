@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -354,7 +355,22 @@ class SupabasePrescriptionRepository:
             )
         self._settings = settings
         self._client = client
+        self._loop_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+        self._signed_url_cache: dict[str, tuple[str, float]] = {}
         self._upload_cache: dict[str, UploadRecord] = {}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        loop = asyncio.get_running_loop()
+        pooled = self._loop_clients.get(loop)
+        if pooled is None or pooled.is_closed:
+            pooled = httpx.AsyncClient(
+                timeout=self._settings.ai_timeout_seconds,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self._loop_clients[loop] = pooled
+        return pooled
 
     def _headers(
         self,
@@ -440,8 +456,7 @@ class SupabasePrescriptionRepository:
         if content_type:
             headers["Content-Type"] = content_type
 
-        owns_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=self._settings.ai_timeout_seconds)
+        client = self._get_client()
         try:
             response = await client.request(
                 method,
@@ -454,9 +469,6 @@ class SupabasePrescriptionRepository:
         except httpx.HTTPError as exc:
             logger.error("Supabase HTTP transport failure", extra={"error": str(exc), "path": path})
             raise RepositoryError(f"Failed to communicate with Supabase: {exc}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
 
         if response.status_code >= 400:
             logger.error(
@@ -478,16 +490,9 @@ class SupabasePrescriptionRepository:
             )
         return data if isinstance(data, dict) else {"name": bucket_name}
 
-    async def _create_signed_url(self, object_path: str, *, expires_in: int = 3600) -> str:
-        """Create a short-lived signed URL for a private storage object."""
-        bucket_name = self._settings.supabase_storage_bucket
-        resp = await self._request(
-            "POST",
-            f"/storage/v1/object/sign/{bucket_name}/{object_path}",
-            json_body={"expiresIn": expires_in},
-        )
-        payload = resp.json()
-        signed_path = payload.get("signedURL") or payload.get("signedUrl") or ""
+    def _normalize_signed_url(
+        self, bucket_name: str, object_path: str, signed_path: str
+    ) -> str:
         if not signed_path:
             return (
                 f"{self._settings.supabase_url}/storage/v1/object/authenticated/"
@@ -498,6 +503,94 @@ class SupabasePrescriptionRepository:
         if signed_path.startswith("/storage/v1"):
             return f"{self._settings.supabase_url}{signed_path}"
         return f"{self._settings.supabase_url}/storage/v1{signed_path}"
+
+    def _get_cached_signed_url(self, object_path: str) -> str | None:
+        cached = self._signed_url_cache.get(object_path)
+        if cached is None:
+            return None
+        url, expires_at = cached
+        if time.monotonic() < expires_at:
+            return url
+        self._signed_url_cache.pop(object_path, None)
+        return None
+
+    def _cache_signed_url(self, object_path: str, url: str, expires_in: int) -> None:
+        if expires_in >= 120 and url:
+            ttl = min(expires_in - 60, 1800)
+            self._signed_url_cache[object_path] = (url, time.monotonic() + ttl)
+
+    async def _create_signed_url(self, object_path: str, *, expires_in: int = 3600) -> str:
+        """Create a short-lived signed URL for a private storage object."""
+        cached = self._get_cached_signed_url(object_path)
+        if cached is not None:
+            return cached
+
+        bucket_name = self._settings.supabase_storage_bucket
+        resp = await self._request(
+            "POST",
+            f"/storage/v1/object/sign/{bucket_name}/{object_path}",
+            json_body={"expiresIn": expires_in},
+        )
+        payload = resp.json()
+        signed_path = payload.get("signedURL") or payload.get("signedUrl") or ""
+        resolved = self._normalize_signed_url(bucket_name, object_path, signed_path)
+        if signed_path:
+            self._cache_signed_url(object_path, resolved, expires_in)
+        return resolved
+
+    async def _create_signed_urls_batch(
+        self, object_paths: list[str], *, expires_in: int = 3600
+    ) -> dict[str, str]:
+        """Sign multiple private storage objects in one request, caching valid URLs."""
+        unique_paths = list(dict.fromkeys(p for p in object_paths if p))
+        resolved: dict[str, str] = {}
+        uncached: list[str] = []
+        for path in unique_paths:
+            cached = self._get_cached_signed_url(path)
+            if cached is not None:
+                resolved[path] = cached
+            else:
+                uncached.append(path)
+
+        if not uncached:
+            return resolved
+
+        bucket_name = self._settings.supabase_storage_bucket
+        try:
+            resp = await self._request(
+                "POST",
+                f"/storage/v1/object/sign/{bucket_name}",
+                json_body={"expiresIn": expires_in, "paths": uncached},
+            )
+            items = resp.json()
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict) or item.get("error"):
+                        continue
+                    item_path = str(item.get("path") or "")
+                    signed_path = str(item.get("signedURL") or item.get("signedUrl") or "")
+                    if item_path and signed_path:
+                        url = self._normalize_signed_url(bucket_name, item_path, signed_path)
+                        self._cache_signed_url(item_path, url, expires_in)
+                        resolved[item_path] = url
+        except RepositoryError:
+            logger.debug("Batch signed URL endpoint unavailable; falling back to per-object signing")
+
+        remaining = [p for p in uncached if p not in resolved]
+        if remaining:
+            semaphore = asyncio.Semaphore(8)
+
+            async def _sign_one(path: str) -> tuple[str, str]:
+                async with semaphore:
+                    try:
+                        return path, await self._create_signed_url(path, expires_in=expires_in)
+                    except RepositoryError:
+                        return path, ""
+
+            for path, url in await asyncio.gather(*(_sign_one(p) for p in remaining)):
+                resolved[path] = url
+
+        return resolved
 
     @staticmethod
     def _is_valid_uuid(value: str) -> bool:
@@ -794,12 +887,17 @@ class SupabasePrescriptionRepository:
         self,
         row: dict[str, object],
         patient: dict[str, object] | None = None,
+        *,
+        pre_resolved_image_url: str | None = None,
     ) -> PrescriptionRecord:
         original_file_path = str(row.get("original_file_path") or "")
-        try:
-            image_url = await self._resolve_image_url(original_file_path)
-        except RepositoryError:
-            image_url = ""
+        if pre_resolved_image_url is not None:
+            image_url = pre_resolved_image_url
+        else:
+            try:
+                image_url = await self._resolve_image_url(original_file_path)
+            except RepositoryError:
+                image_url = ""
 
         patient_lang = (patient or {}).get("preferred_language")
         preferred_lang_override: LanguageCode | None = (
@@ -863,27 +961,45 @@ class SupabasePrescriptionRepository:
         return await self._row_to_prescription(row, patient)
 
     async def list_prescriptions(self) -> list[PrescriptionRecord]:
-        rx_resp = await self._request(
-            "GET",
-            f"/rest/v1/{self._settings.supabase_prescriptions_table}",
-            params={"select": "*", "order": "created_at.desc"},
-        )
-        pt_resp = await self._request(
-            "GET",
-            f"/rest/v1/{self._settings.supabase_patients_table}",
-            params={"select": "*"},
+        rx_resp, pt_resp = await asyncio.gather(
+            self._request(
+                "GET",
+                f"/rest/v1/{self._settings.supabase_prescriptions_table}",
+                params={"select": "*", "order": "created_at.desc"},
+            ),
+            self._request(
+                "GET",
+                f"/rest/v1/{self._settings.supabase_patients_table}",
+                params={"select": "*"},
+            ),
         )
         rx_rows = rx_resp.json()
         pt_rows = pt_resp.json()
         patients_by_id = {
             str(p["id"]): p for p in pt_rows if isinstance(p, dict) and p.get("id")
         }
+        storage_paths = [
+            str(row.get("original_file_path") or "")
+            for row in rx_rows
+            if isinstance(row, dict)
+            and row.get("original_file_path")
+            and not str(row.get("original_file_path")).startswith(("sample://", "/", "http://", "https://"))
+        ]
+        signed_urls = await self._create_signed_urls_batch(storage_paths) if storage_paths else {}
         records: list[PrescriptionRecord] = []
         for row in rx_rows:
             if not isinstance(row, dict):
                 continue
             pid = str(row.get("patient_id") or "")
-            records.append(await self._row_to_prescription(row, patients_by_id.get(pid)))
+            raw_path = str(row.get("original_file_path") or "")
+            pre_resolved = signed_urls.get(raw_path) if raw_path in signed_urls else None
+            records.append(
+                await self._row_to_prescription(
+                    row,
+                    patients_by_id.get(pid),
+                    pre_resolved_image_url=pre_resolved,
+                )
+            )
         return records
 
     async def list_patients(

@@ -154,8 +154,13 @@ export function parseApiError(error: unknown): ApiServiceError {
       | undefined;
 
     if (!error.response) {
+      const isTimeout =
+        error.code === 'ECONNABORTED' ||
+        error.message.toLowerCase().includes('timeout');
       return new ApiServiceError(
-        'Unable to reach the PillSathi API server. Verify VITE_API_BASE_URL and ensure the FastAPI backend is running.',
+        isTimeout
+          ? 'Timed out waiting for the PillSathi API server. Ensure the FastAPI backend is responsive and check server logs.'
+          : 'Unable to reach the PillSathi API server. Verify VITE_API_BASE_URL and ensure the FastAPI backend is running.',
         { statusCode: null, isNetworkError: true }
       );
     }

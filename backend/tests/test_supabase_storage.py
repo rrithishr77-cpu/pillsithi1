@@ -157,3 +157,84 @@ def test_rls_access_denied_maps_to_clear_403_storage_authorization_error() -> No
     body = resp.json()
     assert body["errorCode"] == "storage_authorization_error"
     assert "publishable" in body["detail"]
+
+
+def test_list_prescriptions_batches_and_caches_signed_urls() -> None:
+    import asyncio
+
+    sign_calls: list[tuple[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/v1/prescriptions":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "patient_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                        "original_file_path": "rx1/photo1.jpg",
+                        "verification_status": "pending_verification",
+                        "created_at": "2026-12-15T04:00:00+00:00",
+                    },
+                    {
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "patient_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                        "original_file_path": "rx2/photo2.jpg",
+                        "verification_status": "pending_verification",
+                        "created_at": "2026-12-15T04:01:00+00:00",
+                    },
+                ],
+            )
+        if request.url.path == "/rest/v1/patients":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                        "display_name": "Patient One",
+                        "preferred_language": "ta",
+                    },
+                    {
+                        "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                        "display_name": "Patient Two",
+                        "preferred_language": "hi",
+                    },
+                ],
+            )
+        if request.url.path == "/storage/v1/object/sign/prescriptions":
+            payload = json.loads(request.content.decode("utf-8"))
+            sign_calls.append((request.url.path, payload))
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "error": None,
+                        "path": "rx1/photo1.jpg",
+                        "signedURL": "/object/sign/prescriptions/rx1/photo1.jpg?token=tok1",
+                    },
+                    {
+                        "error": None,
+                        "path": "rx2/photo2.jpg",
+                        "signedURL": "/object/sign/prescriptions/rx2/photo2.jpg?token=tok2",
+                    },
+                ],
+            )
+        return httpx.Response(404, json={"error": "unexpected path"})
+
+    settings = Settings(
+        log_json=False,
+        supabase_url="https://example.supabase.co",
+        supabase_service_role_key="sb_secret_test_only_key_999",
+        supabase_storage_bucket="prescriptions",
+    )
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    repo = SupabasePrescriptionRepository(settings, client=mock_client)
+
+    first = asyncio.run(repo.list_prescriptions())
+    second = asyncio.run(repo.list_prescriptions())
+
+    assert len(first) == 2
+    assert first[0].imageUrl.endswith("rx1/photo1.jpg?token=tok1")
+    assert first[1].imageUrl.endswith("rx2/photo2.jpg?token=tok2")
+    assert len(second) == 2
+    assert len(sign_calls) == 1
