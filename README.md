@@ -103,7 +103,7 @@ PillSathi/
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/viswajit-maker/PillSathi.git
+git clone https://github.com/viswajit-maker/pillsithi1.git
 cd PillSathi
 ```
 
